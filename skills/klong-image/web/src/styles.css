@@ -1043,6 +1043,12 @@ a {
   z-index: 4;
   box-shadow: 0 -10px 16px 2px var(--st-card);
 }
+.ka-submit-cta:disabled {
+  opacity: 1;
+  background: color-mix(in srgb, var(--st-cta) 46%, var(--st-card));
+  border-color: color-mix(in srgb, var(--st-cta) 46%, var(--st-card));
+  color: color-mix(in srgb, var(--st-cta-fg) 68%, var(--st-card));
+}
 
 .ka-pill {
   height: 24px;
