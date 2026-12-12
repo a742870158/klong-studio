@@ -1283,6 +1283,33 @@
                         @click="openGeneratedImage(slot.image)"
                       />
                       <template v-if="slot.image.url">
+                        <div class="ka-card-top-actions" @click.stop>
+                          <button
+                            type="button"
+                            class="ka-card-top-btn is-pill"
+                            :class="{ 'is-copied': isImageCopied(slot.image.id || slot.image.url) }"
+                            title="复制原图到剪贴板"
+                            :disabled="isImageCopying(slot.image.id || slot.image.url)"
+                            @click="copyMediaImage(slot.image.url, slot.image.id || slot.image.url)"
+                          >
+                            <Icon
+                              :icon="isImageCopying(slot.image.id || slot.image.url) ? 'lucide:loader-circle' : (isImageCopied(slot.image.id || slot.image.url) ? 'lucide:check' : 'lucide:copy')"
+                              :class="{ spin: isImageCopying(slot.image.id || slot.image.url) }"
+                              width="12.5"
+                              height="12.5"
+                            />
+                            <span>{{ isImageCopied(slot.image.id || slot.image.url) ? '已复制' : '复制' }}</span>
+                          </button>
+                          <a
+                            :href="downloadHref(slot.image.url)"
+                            download
+                            class="ka-card-top-btn"
+                            title="下载原图"
+                            @click.prevent.stop="downloadMediaFile(slot.image.url, slot.image.output || `${deriveSmartJobTitle(job.prompt, job.name, 'image')}-${slot.image.index}.png`)"
+                          >
+                            <Icon icon="lucide:download" width="13" height="13" />
+                          </a>
+                        </div>
                         <div class="ka-card-scrim" aria-hidden="true"></div>
                         <div class="ka-hover-dock" @click.stop>
                           <button
@@ -1322,33 +1349,6 @@
                             <Icon icon="lucide:clapperboard" width="13" height="13" />
                             <span>转视频</span>
                           </button>
-                          <span class="ka-dock-sep" aria-hidden="true"></span>
-                          <button
-                            type="button"
-                            class="ka-dock-btn"
-                            :class="{ 'is-copied': isImageCopied(slot.image.id || slot.image.url) }"
-                            title="复制原图到剪贴板"
-                            :disabled="isImageCopying(slot.image.id || slot.image.url)"
-                            @click="copyMediaImage(slot.image.url, slot.image.id || slot.image.url)"
-                          >
-                            <Icon
-                              :icon="isImageCopying(slot.image.id || slot.image.url) ? 'lucide:loader-circle' : (isImageCopied(slot.image.id || slot.image.url) ? 'lucide:check' : 'lucide:copy')"
-                              :class="{ spin: isImageCopying(slot.image.id || slot.image.url) }"
-                              width="13"
-                              height="13"
-                            />
-                            <span>{{ isImageCopied(slot.image.id || slot.image.url) ? '已复制' : '复制' }}</span>
-                          </button>
-                          <a
-                            :href="downloadHref(slot.image.url)"
-                            download
-                            class="ka-dock-btn"
-                            title="下载原图"
-                            @click.prevent.stop="downloadMediaFile(slot.image.url, slot.image.output || `${deriveSmartJobTitle(job.prompt, job.name, 'image')}-${slot.image.index}.png`)"
-                          >
-                            <Icon icon="lucide:download" width="13" height="13" />
-                            <span>下载</span>
-                          </a>
                         </div>
                       </template>
                     </article>
@@ -1436,15 +1436,42 @@
                       class="ka-art-card"
                       :style="img.width && img.height && !isImgLoaded(img.url) ? { aspectRatio: `${img.width} / ${img.height}` } : undefined"
                     >
-                      <button
-                        type="button"
-                        class="ka-card-star-btn"
-                        :class="{ 'is-starred': Boolean(img.starred) }"
-                        :title="img.starred ? '取消星标常用' : '设为星标常用（支持跨文件夹一键引用）'"
-                        @click.stop="toggleStarAsset(img)"
-                      >
-                        <Icon :icon="img.starred ? 'lucide:star-filled' : 'lucide:star'" width="13" height="13" />
-                      </button>
+                      <div class="ka-card-top-actions" @click.stop>
+                        <button
+                          type="button"
+                          class="ka-card-top-btn is-pill"
+                          :class="{ 'is-copied': isImageCopied(img.id || img.url) }"
+                          title="复制原图到剪贴板"
+                          :disabled="isImageCopying(img.id || img.url)"
+                          @click="copyMediaImage(img.url, img.id || img.url)"
+                        >
+                          <Icon
+                            :icon="isImageCopying(img.id || img.url) ? 'lucide:loader-circle' : (isImageCopied(img.id || img.url) ? 'lucide:check' : 'lucide:copy')"
+                            :class="{ spin: isImageCopying(img.id || img.url) }"
+                            width="12.5"
+                            height="12.5"
+                          />
+                          <span>{{ isImageCopied(img.id || img.url) ? '已复制' : '复制' }}</span>
+                        </button>
+                        <a
+                          :href="downloadHref(img.url)"
+                          :download="img.name"
+                          class="ka-card-top-btn"
+                          title="下载原图"
+                          @click.prevent.stop="downloadMediaFile(img.url, img.name)"
+                        >
+                          <Icon icon="lucide:download" width="13" height="13" />
+                        </a>
+                        <button
+                          type="button"
+                          class="ka-card-top-btn"
+                          :class="{ 'is-starred': Boolean(img.starred) }"
+                          :title="img.starred ? '取消星标常用' : '设为星标常用（支持跨文件夹一键引用）'"
+                          @click="toggleStarAsset(img)"
+                        >
+                          <Icon :icon="img.starred ? 'lucide:star-filled' : 'lucide:star'" width="13" height="13" />
+                        </button>
+                      </div>
                       <div v-if="!isImgLoaded(img.url)" class="ka-img-shimmer" aria-hidden="true"></div>
                       <img
                         :src="img.url"
@@ -1481,33 +1508,6 @@
                           <Icon icon="lucide:clapperboard" width="13" height="13" />
                           <span>转视频</span>
                         </button>
-                        <span class="ka-dock-sep" aria-hidden="true"></span>
-                        <button
-                          type="button"
-                          class="ka-dock-btn"
-                          :class="{ 'is-copied': isImageCopied(img.id || img.url) }"
-                          title="复制原图到剪贴板"
-                          :disabled="isImageCopying(img.id || img.url)"
-                          @click="copyMediaImage(img.url, img.id || img.url)"
-                        >
-                          <Icon
-                            :icon="isImageCopying(img.id || img.url) ? 'lucide:loader-circle' : (isImageCopied(img.id || img.url) ? 'lucide:check' : 'lucide:copy')"
-                            :class="{ spin: isImageCopying(img.id || img.url) }"
-                            width="13"
-                            height="13"
-                          />
-                          <span>{{ isImageCopied(img.id || img.url) ? '已复制' : '复制' }}</span>
-                        </button>
-                        <a
-                          :href="downloadHref(img.url)"
-                          :download="img.name"
-                          class="ka-dock-btn"
-                          title="下载原图"
-                          @click.prevent.stop="downloadMediaFile(img.url, img.name)"
-                        >
-                          <Icon icon="lucide:download" width="13" height="13" />
-                          <span>下载</span>
-                        </a>
                       </div>
                     </article>
                   </div>
