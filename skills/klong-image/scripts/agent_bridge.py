@@ -10,6 +10,7 @@ import http.client
 import ipaddress
 import json
 import os
+import queue
 import re
 import secrets
 import shutil
@@ -1558,7 +1559,49 @@ class AgentManager:
         self._cancel_events: dict[str, threading.Event] = {}
         self._active_streams: dict[str, Any] = {}
         self._pending_approvals: dict[str, dict[str, Any]] = {}
+        self._subscribers: dict[str, set[queue.Queue[dict[str, Any]]]] = {}
         self.load()
+
+    def _emit_event(self, session_id: str, event: dict[str, Any]) -> None:
+        sid = _clean(session_id)
+        if not sid:
+            return
+        with self.lock:
+            queues = list(self._subscribers.get(sid) or ())
+        for q in queues:
+            try:
+                q.put_nowait(event)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    q.put_nowait(event)
+                except queue.Full:
+                    pass
+
+    def subscribe_session(self, session_id: str) -> tuple[dict[str, Any] | None, queue.Queue[dict[str, Any]] | None]:
+        sid = _clean(session_id)
+        with self.lock:
+            session = self.sessions.get(sid)
+            if not session:
+                return None, None
+            snap = json.loads(json.dumps(session))
+            q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=512)
+            self._subscribers.setdefault(sid, set()).add(q)
+            return snap, q
+
+    def unsubscribe_session(self, session_id: str, q: queue.Queue[dict[str, Any]] | None) -> None:
+        if q is None:
+            return
+        sid = _clean(session_id)
+        with self.lock:
+            subs = self._subscribers.get(sid)
+            if subs:
+                subs.discard(q)
+                if not subs:
+                    self._subscribers.pop(sid, None)
 
     @property
     def storage_path(self) -> Path:
@@ -1623,13 +1666,17 @@ class AgentManager:
         with self.lock:
             ordered = sorted(
                 self.sessions.values(),
-                key=lambda s: str(s.get("updated_at") or s.get("created_at") or ""),
+                key=lambda s: (
+                    1 if s.get("pinned") else 0,
+                    str(s.get("updated_at") or s.get("created_at") or ""),
+                ),
                 reverse=True,
             )
             summaries = [
                 {
                     "id": s["id"],
                     "title": s.get("title") or "新对话",
+                    "pinned": bool(s.get("pinned")),
                     "engine": s.get("engine") or "api",
                     "model": s.get("model") or "",
                     "status": s.get("status") or "idle",
@@ -1712,8 +1759,111 @@ class AgentManager:
                     if not msgs[-1].get("content") and not msgs[-1].get("jobs"):
                         msgs[-1]["content"] = "已停止生成"
                 self.persist()
-                return json.loads(json.dumps(session))
+                snap = json.loads(json.dumps(session))
+                self._emit_event(sid, {"type": "full_session", "session_id": sid, "session_status": "idle", "session": snap})
+                return snap
         return {"id": sid, "cancelled": True}
+
+    def mutate_session(self, session_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        sid = _clean(session_id)
+        action = _clean(payload.get("action")).lower()
+        if not sid:
+            raise ValueError("缺少会话 ID")
+        if action in {"truncate_from"}:
+            with self.lock:
+                cur = self.sessions.get(sid)
+                is_busy = bool(cur and cur.get("status") in {"running", "awaiting_approval"})
+            if is_busy:
+                self.cancel_session(sid)
+
+        with self.lock:
+            session = self.sessions.get(sid)
+            if not session:
+                raise ValueError("对话不存在")
+            now = _now_iso()
+
+            if action == "rename":
+                new_title = _clean(payload.get("title"))[:48]
+                if not new_title:
+                    raise ValueError("标题不能为空")
+                session["title"] = new_title
+                session["title_generated"] = True
+                session["has_topic"] = True
+                session["updated_at"] = now
+                self.persist()
+                return {"session": json.loads(json.dumps(session))}
+
+            if action == "pin":
+                next_pin = bool(payload["pinned"]) if "pinned" in payload else not bool(session.get("pinned"))
+                session["pinned"] = next_pin
+                self.persist()
+                return {"session": json.loads(json.dumps(session)), "pinned": next_pin}
+
+            if session.get("status") in {"running", "awaiting_approval"} and action != "branch_from":
+                raise ValueError("当前对话正在生成中，请先点击停止再修改消息")
+
+            msgs: list[dict[str, Any]] = list(session.get("messages") or [])
+            msg_id = _clean(payload.get("message_id"))
+            idx = next((i for i, m in enumerate(msgs) if _clean(m.get("id")) == msg_id), -1)
+            if idx < 0:
+                raise ValueError("目标消息不存在")
+
+            if action == "delete_message":
+                delete_pair = bool(payload.get("pair"))
+                if delete_pair and msgs[idx].get("role") == "user" and idx + 1 < len(msgs) and msgs[idx + 1].get("role") == "assistant":
+                    del msgs[idx:idx + 2]
+                else:
+                    del msgs[idx]
+                session["messages"] = msgs
+                session["cli_session_id"] = ""
+                session["updated_at"] = now
+                self.persist()
+                return {"session": json.loads(json.dumps(session))}
+
+            if action == "truncate_from":
+                target = msgs[idx]
+                retracted = {
+                    "content": str(target.get("content") or ""),
+                    "asset_ids": list(target.get("asset_ids") or []),
+                }
+                session["messages"] = msgs[:idx]
+                session["cli_session_id"] = ""
+                session["status"] = "idle"
+                session["updated_at"] = now
+                self.persist()
+                return {"session": json.loads(json.dumps(session)), "retracted": retracted}
+
+            if action == "branch_from":
+                cloned_msgs = json.loads(json.dumps(msgs[:idx + 1]))
+                for cm in cloned_msgs:
+                    cm["id"] = secrets.token_hex(6)
+                    if cm.get("status") == "streaming":
+                        cm["status"] = "done"
+                        cm["thinking_done"] = True
+                new_sid = secrets.token_hex(8)
+                base_title = str(session.get("title") or "新对话").replace(" (分支)", "")[:22]
+                branched = {
+                    "id": new_sid,
+                    "title": f"{base_title} (分支)",
+                    "title_generated": True,
+                    "has_topic": True,
+                    "pinned": False,
+                    "engine": session.get("engine") or "api",
+                    "cli_session_id": "",
+                    "model": session.get("model") or "",
+                    "reasoning_effort": session.get("reasoning_effort") or "auto",
+                    "connection_id": session.get("connection_id") or "",
+                    "status": "idle",
+                    "created_at": now,
+                    "updated_at": now,
+                    "error": "",
+                    "messages": cloned_msgs,
+                }
+                self.sessions[new_sid] = branched
+                self.persist()
+                return {"session": json.loads(json.dumps(branched))}
+
+            raise ValueError(f"不支持的会话操作: {action}")
 
     def delete_session(self, session_id: str) -> dict[str, Any]:
         sid = _clean(session_id)
@@ -1739,8 +1889,12 @@ class AgentManager:
         return {"id": sid, "deleted": True}
 
     def send_message(self, payload: dict[str, Any]) -> dict[str, Any]:
+        turn_action = _clean(payload.get("turn_action")).lower() or "send"
+        if turn_action not in {"send", "edit", "regenerate", "continue"}:
+            raise ValueError(f"不支持的对话动作: {turn_action}")
+        target_msg_id = _clean(payload.get("target_message_id"))
         message_text = str(payload.get("message") or "").strip()
-        if not message_text or len(message_text) > 32_000:
+        if turn_action in {"send", "edit"} and (not message_text or len(message_text) > 32_000):
             raise ValueError("请输入对话内容（不超过 32,000 字）")
         raw_engine = _clean(payload.get("engine")).lower() or "api"
         engine = raw_engine if raw_engine in {"api", "codex", "claude", "agy"} else "api"
@@ -1769,9 +1923,23 @@ class AgentManager:
             if reasoning_effort == "auto" and _clean(rt.get("default_effort")).lower() not in {"", "auto"}:
                 reasoning_effort = _clean(rt.get("default_effort")).lower()
 
+        sid_req = _clean(payload.get("session_id"))
+        if turn_action in {"edit", "regenerate", "continue"} and sid_req:
+            with self.lock:
+                cur_s = self.sessions.get(sid_req)
+                needs_cancel = bool(cur_s and cur_s.get("status") in {"running", "awaiting_approval"})
+            if needs_cancel:
+                self.cancel_session(sid_req)
+
+        continue_prior_content = ""
+        continue_prior_thinking = ""
+        is_continue = turn_action == "continue"
+
         with self.lock:
-            sid = _clean(payload.get("session_id"))
+            sid = sid_req
             session = self.sessions.get(sid) if sid else None
+            if turn_action in {"edit", "regenerate", "continue"} and not session:
+                raise ValueError("对话不存在")
             if session and session.get("status") in {"running", "awaiting_approval"}:
                 raise ValueError("当前对话正在处理或等待审批中，请先完成审批或点击停止")
             now = _now_iso()
@@ -1783,6 +1951,7 @@ class AgentManager:
                     "title": initial_title,
                     "title_generated": False,
                     "has_topic": has_topic,
+                    "pinned": False,
                     "engine": engine,
                     "cli_session_id": "",
                     "model": model,
@@ -1796,7 +1965,7 @@ class AgentManager:
                 }
                 self.sessions[sid] = session
             else:
-                if session.get("engine") != engine:
+                if session.get("engine") != engine or turn_action in {"edit", "regenerate", "continue"}:
                     session["cli_session_id"] = ""
                 session["engine"] = engine
                 if model:
@@ -1804,7 +1973,7 @@ class AgentManager:
                 session["reasoning_effort"] = reasoning_effort
                 if connection_id:
                     session["connection_id"] = connection_id
-                if not session.get("has_topic"):
+                if not session.get("has_topic") and message_text:
                     cand_title, has_topic = _heuristic_title(message_text)
                     if has_topic:
                         session["title"] = cand_title
@@ -1813,34 +1982,127 @@ class AgentManager:
                 session["updated_at"] = now
                 session["error"] = ""
 
-            user_msg: dict[str, Any] = {
-                "id": secrets.token_hex(6),
-                "role": "user",
-                "content": message_text,
-                "asset_ids": attached_assets,
-                "created_at": now,
-            }
-            assistant_msg_id = secrets.token_hex(6)
-            assistant_msg: dict[str, Any] = {
-                "id": assistant_msg_id,
-                "role": "assistant",
-                "engine": engine,
-                "model": model,
-                "reasoning_effort": reasoning_effort,
-                "status": "streaming",
-                "thinking": "",
-                "has_reasoning": False,
-                "reasoning_tokens": 0,
-                "thinking_done": False,
-                "thinking_seconds": 0,
-                "content": "",
-                "tool_calls": [],
-                "jobs": [],
-                "stopped": False,
-                "created_at": now,
-            }
-            session["messages"].append(user_msg)
-            session["messages"].append(assistant_msg)
+            msgs = list(session.get("messages") or [])
+            if turn_action == "edit":
+                idx = next((i for i, m in enumerate(msgs) if _clean(m.get("id")) == target_msg_id and m.get("role") == "user"), -1)
+                if idx < 0:
+                    raise ValueError("要编辑的用户消息不存在")
+                msgs = msgs[:idx]
+                user_msg = {
+                    "id": target_msg_id,
+                    "role": "user",
+                    "content": message_text,
+                    "asset_ids": attached_assets,
+                    "created_at": now,
+                }
+                assistant_msg_id = secrets.token_hex(6)
+                assistant_msg = {
+                    "id": assistant_msg_id,
+                    "role": "assistant",
+                    "engine": engine,
+                    "model": model,
+                    "reasoning_effort": reasoning_effort,
+                    "status": "streaming",
+                    "thinking": "",
+                    "has_reasoning": False,
+                    "reasoning_tokens": 0,
+                    "thinking_done": False,
+                    "thinking_seconds": 0,
+                    "content": "",
+                    "tool_calls": [],
+                    "jobs": [],
+                    "stopped": False,
+                    "created_at": now,
+                }
+                msgs.extend([user_msg, assistant_msg])
+                session["messages"] = msgs
+            elif turn_action == "regenerate":
+                idx = next((i for i, m in enumerate(msgs) if _clean(m.get("id")) == target_msg_id), len(msgs) - 1)
+                if idx < 0:
+                    raise ValueError("未找到可重新生成的消息")
+                u_idx = idx
+                if msgs[idx].get("role") != "user":
+                    u_idx = next((i for i in range(idx - 1, -1, -1) if msgs[i].get("role") == "user"), -1)
+                if u_idx < 0:
+                    raise ValueError("未找到上一条用户提问，无法重新生成")
+                attached_assets = [_clean(a) for a in (msgs[u_idx].get("asset_ids") or []) if _clean(a)][:8]
+                msgs = msgs[:u_idx + 1]
+                assistant_msg_id = secrets.token_hex(6)
+                assistant_msg = {
+                    "id": assistant_msg_id,
+                    "role": "assistant",
+                    "engine": engine,
+                    "model": model,
+                    "reasoning_effort": reasoning_effort,
+                    "status": "streaming",
+                    "thinking": "",
+                    "has_reasoning": False,
+                    "reasoning_tokens": 0,
+                    "thinking_done": False,
+                    "thinking_seconds": 0,
+                    "content": "",
+                    "tool_calls": [],
+                    "jobs": [],
+                    "stopped": False,
+                    "created_at": now,
+                }
+                msgs.append(assistant_msg)
+                session["messages"] = msgs
+            elif turn_action == "continue":
+                idx = next((i for i, m in enumerate(msgs) if _clean(m.get("id")) == target_msg_id and m.get("role") == "assistant"), -1)
+                if idx < 0:
+                    idx = next((i for i in range(len(msgs) - 1, -1, -1) if msgs[i].get("role") == "assistant"), -1)
+                if idx < 0:
+                    raise ValueError("未找到可继续生成的回复")
+                u_idx = next((i for i in range(idx - 1, -1, -1) if msgs[i].get("role") == "user"), -1)
+                if u_idx >= 0:
+                    attached_assets = [_clean(a) for a in (msgs[u_idx].get("asset_ids") or []) if _clean(a)][:8]
+                msgs = msgs[:idx + 1]
+                target_a = msgs[idx]
+                raw_prev = str(target_a.get("content") or "")
+                continue_prior_content = "" if raw_prev.strip() == "已停止生成" else raw_prev
+                continue_prior_thinking = str(target_a.get("thinking") or "")
+                assistant_msg_id = str(target_a["id"])
+                target_a.update({
+                    "engine": engine,
+                    "model": model,
+                    "reasoning_effort": reasoning_effort,
+                    "status": "streaming",
+                    "stopped": False,
+                    "is_error": False,
+                    "content": continue_prior_content,
+                })
+                session["messages"] = msgs
+            else:
+                user_msg = {
+                    "id": secrets.token_hex(6),
+                    "role": "user",
+                    "content": message_text,
+                    "asset_ids": attached_assets,
+                    "created_at": now,
+                }
+                assistant_msg_id = secrets.token_hex(6)
+                assistant_msg = {
+                    "id": assistant_msg_id,
+                    "role": "assistant",
+                    "engine": engine,
+                    "model": model,
+                    "reasoning_effort": reasoning_effort,
+                    "status": "streaming",
+                    "thinking": "",
+                    "has_reasoning": False,
+                    "reasoning_tokens": 0,
+                    "thinking_done": False,
+                    "thinking_seconds": 0,
+                    "content": "",
+                    "tool_calls": [],
+                    "jobs": [],
+                    "stopped": False,
+                    "created_at": now,
+                }
+                session["messages"].append(user_msg)
+                session["messages"].append(assistant_msg)
+
             cancel_ev = threading.Event()
             self._cancel_events[sid] = cancel_ev
             self.persist()
@@ -1862,6 +2124,9 @@ class AgentManager:
                 preferred_vid,
                 preferred_img_conn,
                 preferred_vid_conn,
+                is_continue,
+                continue_prior_content,
+                continue_prior_thinking,
             ),
             daemon=True,
         ).start()
@@ -2103,15 +2368,39 @@ class AgentManager:
         return t_out
 
     def _update_live_msg(self, session_id: str, msg_id: str, mutator: Callable[[dict[str, Any]], None]) -> None:
+        patch: dict[str, Any] | None = None
+        sess_status = "running"
         with self.lock:
             session = self.sessions.get(session_id)
             if not session:
                 return
+            sess_status = str(session.get("status") or "running")
             for m in reversed(session.get("messages") or []):
                 if m.get("id") == msg_id:
                     mutator(m)
                     session["updated_at"] = _now_iso()
+                    patch = {
+                        "status": m.get("status") or "streaming",
+                        "thinking": m.get("thinking") or "",
+                        "has_reasoning": bool(m.get("has_reasoning")),
+                        "reasoning_tokens": int(m.get("reasoning_tokens") or 0),
+                        "thinking_done": bool(m.get("thinking_done")),
+                        "thinking_seconds": m.get("thinking_seconds") or 0,
+                        "content": m.get("content") or "",
+                        "tool_calls": json.loads(json.dumps(m.get("tool_calls") or [])),
+                        "jobs": json.loads(json.dumps(m.get("jobs") or [])),
+                        "stopped": bool(m.get("stopped")),
+                        "is_error": bool(m.get("is_error")),
+                    }
                     break
+        if patch is not None:
+            self._emit_event(session_id, {
+                "type": "message_patch",
+                "session_id": session_id,
+                "session_status": sess_status,
+                "message_id": msg_id,
+                "patch": patch,
+            })
 
     def _execute_tool(self, name: str, args: dict[str, Any], created_jobs: list[dict[str, Any]]) -> dict[str, Any]:
         if name == "web_search":
@@ -2767,13 +3056,23 @@ class AgentManager:
         if attached_assets:
             attachment_note = f"\n\n[用户附带了工作台作品 ID: {', '.join(attached_assets)}，可直接作为 reference_asset_ids 传给生图或生视频工具]"
 
+        is_continue = bool(approval_state.get("is_continue"))
+        cont_prior_body = str(approval_state.get("continue_prior_content") or "")
+        cont_prior_think = str(approval_state.get("continue_prior_thinking") or "")
+
         valid_history = [
             m for m in history_msgs
             if m.get("id") != msg_id and str(m.get("content") or "").strip() and not m.get("is_error")
         ][-16:]
+        if is_continue and cont_prior_body:
+            valid_history.append({"role": "assistant", "content": cont_prior_body})
+            valid_history.append({
+                "role": "user",
+                "content": "请紧接你上一条回答末尾截断处直接继续往下输出，不要重复前文已输出内容，不要加开头寒暄，若前文在代码块内中断请自然闭合或续写。",
+            })
 
-        accumulated_text = ""
-        accumulated_thinking = ""
+        accumulated_text = cont_prior_body if is_continue else ""
+        accumulated_thinking = cont_prior_think if is_continue else ""
 
         def _vision_blocks(msg_obj: dict[str, Any]) -> list[tuple[str, str]]:
             if not self.resolve_asset_vision or msg_obj.get("role") != "user":
@@ -3084,9 +3383,16 @@ class AgentManager:
                 if p and p.is_file():
                     attached_paths.append(str(p))
 
-        # On first turn of a CLI session, attach concise Studio context so native Skills/CLI can generate into Studio
+        is_continue = bool(approval_state.get("is_continue"))
+        cont_prior_body = str(approval_state.get("continue_prior_content") or "")
         full_prompt = user_prompt
-        if not cli_session_id:
+        if is_continue and cont_prior_body:
+            full_prompt = (
+                f"你上一轮针对「{user_prompt}」的回答在以下位置中断：\n"
+                f"---\n{cont_prior_body[-1800:]}\n---\n"
+                "请紧接末尾截断处直接继续往下输出，不要重复前文已输出的内容，也不要加寒暄。"
+            )
+        elif not cli_session_id:
             studio_ctx = (
                 f"[小恐龙工作台联动上下文]\n"
                 f"- 共享作品目录 (KLONG_OUTPUT_DIR): {self.output_dir}\n"
@@ -3095,7 +3401,18 @@ class AgentManager:
             )
             if attached_paths:
                 studio_ctx += "- 用户附带的参考图片本地路径:\n" + "\n".join(f"  * {ap}" for ap in attached_paths) + "\n"
-            full_prompt = f"{studio_ctx}\n用户请求：\n{user_prompt}"
+            prior_pairs = [
+                m for m in history_msgs[:-2]
+                if m.get("id") != msg_id and str(m.get("content") or "").strip() and not m.get("is_error")
+            ][-8:]
+            history_block = ""
+            if prior_pairs:
+                lines = [
+                    f"{'用户' if pm.get('role') == 'user' else '助手'}: {str(pm.get('content') or '')[:900]}"
+                    for pm in prior_pairs
+                ]
+                history_block = "\n近期对话上下文：\n" + "\n".join(lines) + "\n"
+            full_prompt = f"{studio_ctx}{history_block}\n用户请求：\n{user_prompt}"
         elif attached_paths:
             full_prompt = f"[附带参考图路径: {', '.join(attached_paths)}]\n\n{user_prompt}"
 
@@ -3245,7 +3562,7 @@ class AgentManager:
                 "reasoning_tokens": reasoning_tokens,
                 "thinking_done": done or bool(accumulated_text) or first_output_ts is not None,
                 "thinking_seconds": t_sec or m.get("thinking_seconds", 0),
-                "content": accumulated_text,
+                "content": f"{cont_prior_body}{accumulated_text}" if (is_continue and cont_prior_body) else accumulated_text,
                 "tool_calls": list(tool_traces),
                 "jobs": list(created_jobs),
             }))
@@ -3489,6 +3806,9 @@ class AgentManager:
         preferred_vid: str = "",
         preferred_img_conn: str = "",
         preferred_vid_conn: str = "",
+        is_continue: bool = False,
+        continue_prior_content: str = "",
+        continue_prior_thinking: str = "",
     ) -> None:
         try:
             with self.lock:
@@ -3505,6 +3825,9 @@ class AgentManager:
                 "preferred_img_conn": preferred_img_conn,
                 "preferred_vid_conn": preferred_vid_conn,
                 "attached_assets": list(attached_assets),
+                "is_continue": is_continue,
+                "continue_prior_content": continue_prior_content,
+                "continue_prior_thinking": continue_prior_thinking,
             }
             if engine in {"codex", "claude", "agy"}:
                 self._run_cli_agent(
@@ -3517,6 +3840,7 @@ class AgentManager:
                     attached_assets, cancel_ev, approval_state,
                 )
 
+            done_snap = None
             with self.lock:
                 session = self.sessions.get(session_id)
                 if session:
@@ -3524,6 +3848,9 @@ class AgentManager:
                     session["updated_at"] = _now_iso()
                     session["error"] = ""
                     self.persist()
+                    done_snap = json.loads(json.dumps(session))
+            if done_snap is not None:
+                self._emit_event(session_id, {"type": "full_session", "session_id": session_id, "session_status": "idle", "session": done_snap})
 
             if engine == "api" and model:
                 threading.Thread(
@@ -3532,6 +3859,7 @@ class AgentManager:
                     daemon=True,
                 ).start()
         except AgentCancelledError:
+            stop_snap = None
             with self.lock:
                 session = self.sessions.get(session_id)
                 if session:
@@ -3546,8 +3874,12 @@ class AgentManager:
                                 m["content"] = "已停止生成"
                             break
                     self.persist()
+                    stop_snap = json.loads(json.dumps(session))
+            if stop_snap is not None:
+                self._emit_event(session_id, {"type": "full_session", "session_id": session_id, "session_status": "idle", "session": stop_snap})
         except Exception as exc:
             err = str(exc)[:600]
+            err_snap = None
             with self.lock:
                 session = self.sessions.get(session_id)
                 if session:
@@ -3562,6 +3894,9 @@ class AgentManager:
                             m["content"] = m["content"] or f"请求失败：{err}"
                             break
                     self.persist()
+                    err_snap = json.loads(json.dumps(session))
+            if err_snap is not None:
+                self._emit_event(session_id, {"type": "full_session", "session_id": session_id, "session_status": "error", "session": err_snap})
         finally:
             with self.lock:
                 self._cancel_events.pop(session_id, None)

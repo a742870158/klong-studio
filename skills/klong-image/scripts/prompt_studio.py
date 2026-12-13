@@ -3657,6 +3657,58 @@ class Handler(BaseHTTPRequestHandler):
             if archive_path:
                 archive_path.unlink(missing_ok=True)
 
+    def agent_stream_response(self, session_id: str) -> None:
+        if not secrets.compare_digest(self.headers.get("X-Klong-Token", ""), self.server.token):
+            self.json_response({"error": "TOKEN_EXPIRED"}, HTTPStatus.FORBIDDEN); return
+        snap, sub_q = self.server.agent.subscribe_session(session_id)
+        if snap is None or sub_q is None:
+            self.json_response({"error": "session not found"}, HTTPStatus.NOT_FOUND); return
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-store")
+        self.send_header("Connection", "keep-alive")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        try:
+            init_ev = json.dumps({
+                "type": "full_session",
+                "session_id": session_id,
+                "session_status": snap.get("status") or "idle",
+                "session": snap,
+            }, ensure_ascii=False)
+            self.wfile.write(f"data: {init_ev}\n\n".encode("utf-8"))
+            self.wfile.flush()
+            if snap.get("status") != "running":
+                return
+            while True:
+                try:
+                    ev = sub_q.get(timeout=12.0)
+                except Exception:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    cur = self.server.agent.get_session(session_id)
+                    if not cur or cur.get("status") != "running":
+                        if cur:
+                            fin_ev = json.dumps({
+                                "type": "full_session",
+                                "session_id": session_id,
+                                "session_status": cur.get("status") or "idle",
+                                "session": cur,
+                            }, ensure_ascii=False)
+                            self.wfile.write(f"data: {fin_ev}\n\n".encode("utf-8"))
+                            self.wfile.flush()
+                        break
+                    continue
+                payload_str = json.dumps(ev, ensure_ascii=False)
+                self.wfile.write(f"data: {payload_str}\n\n".encode("utf-8"))
+                self.wfile.flush()
+                if ev.get("session_status") and ev.get("session_status") != "running":
+                    break
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            self.server.agent.unsubscribe_session(session_id, sub_q)
+
     def do_GET(self) -> None:
         if not self.allowed_host():
             self.send_error(HTTPStatus.FORBIDDEN); return
@@ -3690,6 +3742,9 @@ class Handler(BaseHTTPRequestHandler):
             }); return
         if parsed_path.path == "/api/agent/sessions":
             self.json_response(self.server.agent.list_sessions()); return
+        stream_match = re.fullmatch(r"/api/agent/sessions/([A-Za-z0-9_-]{1,80})/stream", parsed_path.path)
+        if stream_match:
+            self.agent_stream_response(stream_match.group(1)); return
         if parsed_path.path.startswith("/api/agent/sessions/"):
             sid = parsed_path.path.rsplit("/", 1)[-1]
             session = self.server.agent.get_session(sid)
@@ -3818,13 +3873,15 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_response(self.server.agent.install_runtime(clean(payload.get("engine")))); return
             if path == "/api/agent/chat":
                 self.json_response(self.server.agent.send_message(payload), 202); return
-            agent_act = re.fullmatch(r"/api/agent/sessions/([A-Za-z0-9_-]{1,80})/(delete|cancel|approve)", path)
+            agent_act = re.fullmatch(r"/api/agent/sessions/([A-Za-z0-9_-]{1,80})/(delete|cancel|approve|mutate)", path)
             if agent_act:
                 sid, act = agent_act.groups()
                 if act == "approve":
                     self.json_response(self.server.agent.approve_tool_call(sid, payload)); return
                 if act == "cancel":
                     self.json_response(self.server.agent.cancel_session(sid)); return
+                if act == "mutate":
+                    self.json_response(self.server.agent.mutate_session(sid, payload)); return
                 self.json_response(self.server.agent.delete_session(sid)); return
             if path == "/api/settings":
                 self.json_response(self.server.settings.save(payload)); return

@@ -26,9 +26,19 @@ import {
 
 export type RuntimeMode = 'local' | 'browser'
 
+export type AgentStreamEvent = {
+  type: 'message_patch' | 'full_session' | 'stream_error'
+  session_id: string
+  session_status?: string
+  message_id?: string
+  patch?: Record<string, any>
+  session?: Record<string, any>
+}
+
 export interface StudioRuntime {
   readonly mode: RuntimeMode
   request(path: string, options?: RequestInit): Promise<any>
+  subscribeAgentSession(sessionId: string, onEvent: (ev: AgentStreamEvent) => void): () => void
   archive(payload: Record<string, unknown>): Promise<Blob>
   promptPreview(item: { id: string; preview?: string }): string
   downloadUrl(url: string): string
@@ -646,6 +656,52 @@ class LocalRuntime implements StudioRuntime {
     return `${url}${url.includes('?') ? '&' : '?'}download=1`
   }
 
+  subscribeAgentSession(sessionId: string, onEvent: (ev: AgentStreamEvent) => void): () => void {
+    const ctrl = new AbortController()
+    const run = async (retried = false) => {
+      try {
+        const res = await fetch(`/api/agent/sessions/${encodeURIComponent(sessionId)}/stream`, {
+          headers: { 'X-Klong-Token': this.token, Accept: 'text/event-stream' },
+          cache: 'no-store',
+          signal: ctrl.signal,
+        })
+        if (res.status === 403 && !retried && (await this.refreshToken())) {
+          await run(true)
+          return
+        }
+        if (!res.ok || !res.body) {
+          onEvent({ type: 'stream_error', session_id: sessionId })
+          return
+        }
+        const reader = res.body.getReader()
+        const dec = new TextDecoder()
+        let buf = ''
+        while (!ctrl.signal.aborted) {
+          const { value, done } = await reader.read()
+          if (done) break
+          buf += dec.decode(value, { stream: true })
+          const lines = buf.split('\n')
+          buf = lines.pop() || ''
+          for (const rawLine of lines) {
+            const line = rawLine.trim()
+            if (!line.startsWith('data:')) continue
+            const jsonStr = line.slice(5).trim()
+            if (!jsonStr) continue
+            try {
+              const parsed = JSON.parse(jsonStr) as AgentStreamEvent
+              if (parsed && parsed.type) onEvent(parsed)
+            } catch {}
+          }
+        }
+      } catch (err: any) {
+        if (ctrl.signal.aborted || err?.name === 'AbortError') return
+        onEvent({ type: 'stream_error', session_id: sessionId })
+      }
+    }
+    void run()
+    return () => ctrl.abort()
+  }
+
   dispose() {}
 }
 
@@ -665,6 +721,71 @@ class BrowserRuntime implements StudioRuntime {
   private readonly activeJobs = new Set<string>()
   private readonly agentAborters = new Map<string, AbortController>()
   private readonly pendingApprovals = new Map<string, { sessionId: string; resolve: (val: any) => void }>()
+  private readonly liveAgentSessions = new Map<string, Record<string, any>>()
+  private readonly agentPersistTimers = new Map<string, number>()
+  private readonly agentSubscribers = new Map<string, Set<(ev: AgentStreamEvent) => void>>()
+
+  subscribeAgentSession(sessionId: string, onEvent: (ev: AgentStreamEvent) => void): () => void {
+    let set = this.agentSubscribers.get(sessionId)
+    if (!set) {
+      set = new Set()
+      this.agentSubscribers.set(sessionId, set)
+    }
+    set.add(onEvent)
+    const live = this.liveAgentSessions.get(sessionId)
+    if (live) {
+      queueMicrotask(() => {
+        if (!set?.has(onEvent)) return
+        onEvent({
+          type: 'full_session',
+          session_id: sessionId,
+          session_status: String(live.status || 'idle'),
+          session: JSON.parse(JSON.stringify(live)),
+        })
+      })
+    }
+    return () => {
+      const cur = this.agentSubscribers.get(sessionId)
+      if (cur) {
+        cur.delete(onEvent)
+        if (!cur.size) this.agentSubscribers.delete(sessionId)
+      }
+    }
+  }
+
+  private emitAgentEvent(sessionId: string, ev: AgentStreamEvent) {
+    const subs = this.agentSubscribers.get(sessionId)
+    if (!subs?.size) return
+    for (const cb of subs) {
+      try {
+        cb(ev)
+      } catch {}
+    }
+  }
+
+  private schedulePersistAgentSession(sessionId: string, session: Record<string, any>, delayMs = 900) {
+    this.liveAgentSessions.set(sessionId, session)
+    if (this.agentPersistTimers.has(sessionId)) return
+    const timer = window.setTimeout(() => {
+      this.agentPersistTimers.delete(sessionId)
+      const latest = this.liveAgentSessions.get(sessionId) || session
+      void this.db.put('agent_sessions', JSON.parse(JSON.stringify(latest))).catch(() => {})
+    }, delayMs)
+    this.agentPersistTimers.set(sessionId, timer)
+  }
+
+  private async flushPersistAgentSession(sessionId: string, session: Record<string, any>, keepLive = false) {
+    const timer = this.agentPersistTimers.get(sessionId)
+    if (timer !== undefined) {
+      window.clearTimeout(timer)
+      this.agentPersistTimers.delete(sessionId)
+    }
+    const cleanCopy = JSON.parse(JSON.stringify(session))
+    if (keepLive) this.liveAgentSessions.set(sessionId, session)
+    else this.liveAgentSessions.delete(sessionId)
+    await this.db.put('agent_sessions', cleanCopy)
+    return cleanCopy
+  }
 
   async initialize() {
     this.db = await openDB(DB_NAME, DB_VERSION, {
@@ -736,11 +857,12 @@ class BrowserRuntime implements StudioRuntime {
     if (method === 'GET' && url.pathname === '/api/agent/sessions') return this.agentSessions()
     if (method === 'POST' && url.pathname === '/api/agent/chat') return this.agentChat(payload)
 
-    const agentMatch = url.pathname.match(/^\/api\/agent\/sessions\/([A-Za-z0-9_-]+)(?:\/(delete|cancel|approve))?$/)
+    const agentMatch = url.pathname.match(/^\/api\/agent\/sessions\/([A-Za-z0-9_-]+)(?:\/(delete|cancel|approve|mutate))?$/)
     if (method === 'GET' && agentMatch && !agentMatch[2]) return this.getAgentSession(agentMatch[1])
     if (method === 'POST' && agentMatch?.[2] === 'delete') return this.deleteAgentSession(agentMatch[1])
     if (method === 'POST' && agentMatch?.[2] === 'cancel') return this.cancelAgentSession(agentMatch[1])
     if (method === 'POST' && agentMatch?.[2] === 'approve') return this.approveAgentSession(agentMatch[1], payload)
+    if (method === 'POST' && agentMatch?.[2] === 'mutate') return this.mutateAgentSession(agentMatch[1], payload)
 
     const connectionMatch = url.pathname.match(/^\/api\/connections\/([A-Za-z0-9_-]+)(?:\/(activate|delete))?$/)
     if (method === 'POST' && connectionMatch) {
@@ -3240,12 +3362,21 @@ class BrowserRuntime implements StudioRuntime {
   }
 
   private async agentSessions() {
-    const sessions = await this.db.getAll('agent_sessions') as Array<Record<string, any>>
-    sessions.sort((a, b) => String(b.updated_at || b.created_at).localeCompare(String(a.updated_at || a.created_at)))
+    const dbSessions = await this.db.getAll('agent_sessions') as Array<Record<string, any>>
+    const byId = new Map<string, Record<string, any>>()
+    for (const s of dbSessions) byId.set(String(s.id), s)
+    for (const [sid, live] of this.liveAgentSessions.entries()) byId.set(sid, live)
+    const sessions = [...byId.values()]
+    sessions.sort((a, b) => {
+      const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned))
+      if (pinDiff !== 0) return pinDiff
+      return String(b.updated_at || b.created_at).localeCompare(String(a.updated_at || a.created_at))
+    })
     return {
       sessions: sessions.map((s) => ({
         id: s.id,
         title: s.title || '新对话',
+        pinned: Boolean(s.pinned),
         engine: 'api',
         model: s.model || '',
         status: s.status || 'idle',
@@ -3259,6 +3390,8 @@ class BrowserRuntime implements StudioRuntime {
   }
 
   private async getAgentSession(sessionId: string) {
+    const live = this.liveAgentSessions.get(sessionId)
+    if (live) return JSON.parse(JSON.stringify(live))
     const session = await this.db.get('agent_sessions', sessionId)
     if (!session) throw new Error('对话不存在')
     return session
@@ -3303,16 +3436,15 @@ class BrowserRuntime implements StudioRuntime {
     const callId = String(payload.call_id || '')
     const hit = callId ? this.pendingApprovals.get(callId) : [...this.pendingApprovals.values()].find((v) => v.sessionId === sessionId)
     if (hit) {
-      const preSession = await this.db.get('agent_sessions', sessionId) as Record<string, any> | undefined
+      const preSession = this.liveAgentSessions.get(sessionId) || (await this.db.get('agent_sessions', sessionId) as Record<string, any> | undefined)
       if (preSession) {
         preSession.status = 'running'
         preSession.updated_at = nowIso()
-        await this.db.put('agent_sessions', preSession)
+        await this.flushPersistAgentSession(sessionId, preSession, true)
       }
       hit.resolve(payload)
       await new Promise((r) => window.setTimeout(r, 30))
-      const latest = await this.db.get('agent_sessions', sessionId) as Record<string, any> | undefined
-      if (!latest) throw new Error('对话不存在')
+      const latest = await this.getAgentSession(sessionId)
       return latest
     }
 
@@ -3407,7 +3539,7 @@ class BrowserRuntime implements StudioRuntime {
       aborter.abort()
       this.agentAborters.delete(sessionId)
     }
-    const session = await this.db.get('agent_sessions', sessionId) as Record<string, any> | undefined
+    const session = this.liveAgentSessions.get(sessionId) || (await this.db.get('agent_sessions', sessionId) as Record<string, any> | undefined)
     if (!session) throw new Error('对话不存在')
     session.status = 'idle'
     session.updated_at = nowIso()
@@ -3419,8 +3551,9 @@ class BrowserRuntime implements StudioRuntime {
       last.thinking_done = true
       if (!last.content && !(last.jobs?.length)) last.content = '已停止生成'
     }
-    await this.db.put('agent_sessions', session)
-    return session
+    const saved = await this.flushPersistAgentSession(sessionId, session, false)
+    this.emitAgentEvent(sessionId, { type: 'full_session', session_id: sessionId, session_status: 'idle', session: saved })
+    return saved
   }
 
   private async deleteAgentSession(sessionId: string) {
@@ -3429,58 +3562,279 @@ class BrowserRuntime implements StudioRuntime {
       aborter.abort()
       this.agentAborters.delete(sessionId)
     }
+    const timer = this.agentPersistTimers.get(sessionId)
+    if (timer !== undefined) {
+      window.clearTimeout(timer)
+      this.agentPersistTimers.delete(sessionId)
+    }
+    this.liveAgentSessions.delete(sessionId)
     await this.db.delete('agent_sessions', sessionId)
     return { id: sessionId, deleted: true }
   }
 
+  private async mutateAgentSession(sessionId: string, payload: Record<string, any>) {
+    const action = String(payload.action || '').trim().toLowerCase()
+    if (action === 'truncate_from') {
+      const cur = this.liveAgentSessions.get(sessionId) || (await this.db.get('agent_sessions', sessionId) as Record<string, any> | undefined)
+      if (cur && ['running', 'awaiting_approval'].includes(String(cur.status || ''))) {
+        await this.cancelAgentSession(sessionId)
+      }
+    }
+    const session = this.liveAgentSessions.get(sessionId) || (await this.db.get('agent_sessions', sessionId) as Record<string, any> | undefined)
+    if (!session) throw new Error('对话不存在')
+    const now = nowIso()
+
+    if (action === 'rename') {
+      const newTitle = String(payload.title || '').trim().slice(0, 48)
+      if (!newTitle) throw new Error('标题不能为空')
+      session.title = newTitle
+      session.has_topic = true
+      session.title_locked = true
+      session.updated_at = now
+      const saved = await this.flushPersistAgentSession(sessionId, session, this.liveAgentSessions.has(sessionId))
+      return { session: saved }
+    }
+
+    if (action === 'pin') {
+      const nextPin = payload.pinned !== undefined ? Boolean(payload.pinned) : !Boolean(session.pinned)
+      session.pinned = nextPin
+      const saved = await this.flushPersistAgentSession(sessionId, session, this.liveAgentSessions.has(sessionId))
+      return { session: saved, pinned: nextPin }
+    }
+
+    if (['running', 'awaiting_approval'].includes(String(session.status || '')) && action !== 'branch_from') {
+      throw new Error('当前对话正在生成中，请先点击停止再修改消息')
+    }
+
+    const msgs: Array<Record<string, any>> = Array.isArray(session.messages) ? [...session.messages] : []
+    const msgId = String(payload.message_id || '').trim()
+    const idx = msgs.findIndex((m) => String(m?.id || '') === msgId)
+    if (idx < 0) throw new Error('目标消息不存在')
+
+    if (action === 'delete_message') {
+      if (payload.pair && msgs[idx]?.role === 'user' && msgs[idx + 1]?.role === 'assistant') {
+        msgs.splice(idx, 2)
+      } else {
+        msgs.splice(idx, 1)
+      }
+      session.messages = msgs
+      session.updated_at = now
+      const saved = await this.flushPersistAgentSession(sessionId, session, false)
+      return { session: saved }
+    }
+
+    if (action === 'truncate_from') {
+      const target = msgs[idx]
+      const retracted = {
+        content: String(target?.content || ''),
+        asset_ids: Array.isArray(target?.asset_ids) ? [...target.asset_ids] : [],
+      }
+      session.messages = msgs.slice(0, idx)
+      session.status = 'idle'
+      session.updated_at = now
+      const saved = await this.flushPersistAgentSession(sessionId, session, false)
+      return { session: saved, retracted }
+    }
+
+    if (action === 'branch_from') {
+      const clonedMsgs = JSON.parse(JSON.stringify(msgs.slice(0, idx + 1)))
+      for (const cm of clonedMsgs) {
+        cm.id = randomId().slice(0, 12)
+        if (cm.status === 'streaming') {
+          cm.status = 'done'
+          cm.thinking_done = true
+        }
+      }
+      const newSid = randomId().slice(0, 16)
+      const baseTitle = String(session.title || '新对话').replace(' (分支)', '').slice(0, 22)
+      const branched: Record<string, any> = {
+        id: newSid,
+        title: `${baseTitle} (分支)`,
+        has_topic: true,
+        title_locked: true,
+        pinned: false,
+        engine: 'api',
+        model: session.model || '',
+        status: 'idle',
+        created_at: now,
+        updated_at: now,
+        messages: clonedMsgs,
+      }
+      await this.db.put('agent_sessions', branched)
+      return { session: branched }
+    }
+
+    throw new Error(`不支持的会话操作: ${action}`)
+  }
+
   private async agentChat(payload: Record<string, any>) {
+    const turnAction = String(payload.turn_action || 'send').trim().toLowerCase()
+    if (!['send', 'edit', 'regenerate', 'continue'].includes(turnAction)) {
+      throw new Error(`不支持的对话动作: ${turnAction}`)
+    }
+    const targetMsgId = String(payload.target_message_id || '').trim()
     const message = String(payload.message || '').trim()
-    if (!message) throw new Error('请输入对话内容')
+    if ((turnAction === 'send' || turnAction === 'edit') && !message) throw new Error('请输入对话内容')
     const model = String(payload.model || '').trim()
     if (!model) throw new Error('请先选择一个对话模型')
-    const sid = String(payload.session_id || '') || randomId().slice(0, 16)
+    const reqSid = String(payload.session_id || '')
+    if (['edit', 'regenerate', 'continue'].includes(turnAction) && reqSid) {
+      const activeCur = this.liveAgentSessions.get(reqSid) || (await this.db.get('agent_sessions', reqSid) as Record<string, any> | undefined)
+      if (activeCur && ['running', 'awaiting_approval'].includes(String(activeCur.status || ''))) {
+        await this.cancelAgentSession(reqSid)
+      }
+    }
+    const sid = reqSid || randomId().slice(0, 16)
     const now = nowIso()
-    const existing = await this.db.get('agent_sessions', sid) as Record<string, any> | undefined
+    const existing = this.liveAgentSessions.get(sid) || (await this.db.get('agent_sessions', sid) as Record<string, any> | undefined)
+    if (['edit', 'regenerate', 'continue'].includes(turnAction) && !existing) {
+      throw new Error('对话不存在')
+    }
     const greetings = new Set(['你好', '您好', 'hi', 'hello', 'hey', '嗨', '在吗', '测试'])
     const cleanInput = message.replace(/[!！?？.。,，~～]+$/g, '').trim()
-    const isGreeting = greetings.has(cleanInput.toLowerCase()) || cleanInput.length <= 2
+    const isGreeting = !cleanInput || greetings.has(cleanInput.toLowerCase()) || cleanInput.length <= 2
     const autoTitle = isGreeting ? '新对话' : message.replace(/^(帮我|请帮我|请|我想|我要)\s*/, '').split(/[\n。！？!?；;]/)[0].trim().slice(0, 18) || message.slice(0, 18)
-    const session: Record<string, any> = existing || {
-      id: sid,
-      title: autoTitle,
-      has_topic: !isGreeting,
-      engine: 'api',
-      model,
-      status: 'running',
-      created_at: now,
-      updated_at: now,
-      messages: [],
-    }
-    if (existing && !existing.has_topic && !isGreeting) {
+    const session: Record<string, any> = existing
+      ? JSON.parse(JSON.stringify(existing))
+      : {
+          id: sid,
+          title: autoTitle,
+          has_topic: !isGreeting,
+          pinned: false,
+          engine: 'api',
+          model,
+          status: 'running',
+          created_at: now,
+          updated_at: now,
+          messages: [],
+        }
+    if (existing && !session.has_topic && !session.title_locked && !isGreeting && message) {
       session.title = autoTitle
       session.has_topic = true
     }
-    const assistantId = randomId().slice(0, 12)
     session.model = model
     session.status = 'running'
     session.updated_at = now
-    session.messages.push({ id: randomId().slice(0, 12), role: 'user', content: message, asset_ids: payload.asset_ids || [], created_at: now })
-    session.messages.push({
-      id: assistantId,
-      role: 'assistant',
-      engine: 'api',
-      model,
-      status: 'streaming',
-      thinking: '',
-      thinking_done: false,
-      thinking_seconds: 0,
-      content: '',
-      tool_calls: [],
-      jobs: [],
-      stopped: false,
-      created_at: now,
-    })
-    await this.db.put('agent_sessions', session)
+
+    let assistantId = randomId().slice(0, 12)
+    let attachedAssets: string[] = Array.isArray(payload.asset_ids) ? payload.asset_ids.map(String).filter(Boolean) : []
+    let continuePriorContent = ''
+    let continuePriorThinking = ''
+    const isContinue = turnAction === 'continue'
+    const msgs: Array<Record<string, any>> = Array.isArray(session.messages) ? [...session.messages] : []
+
+    if (turnAction === 'edit') {
+      const idx = msgs.findIndex((m) => String(m?.id || '') === targetMsgId && m?.role === 'user')
+      if (idx < 0) throw new Error('要编辑的用户消息不存在')
+      const kept = msgs.slice(0, idx)
+      kept.push({ id: targetMsgId, role: 'user', content: message, asset_ids: attachedAssets, created_at: now })
+      kept.push({
+        id: assistantId,
+        role: 'assistant',
+        engine: 'api',
+        model,
+        reasoning_effort: String(payload.reasoning_effort || 'auto'),
+        status: 'streaming',
+        thinking: '',
+        thinking_done: false,
+        thinking_seconds: 0,
+        content: '',
+        tool_calls: [],
+        jobs: [],
+        stopped: false,
+        created_at: now,
+      })
+      session.messages = kept
+    } else if (turnAction === 'regenerate') {
+      let idx = msgs.findIndex((m) => String(m?.id || '') === targetMsgId)
+      if (idx < 0) idx = msgs.length - 1
+      if (idx < 0) throw new Error('未找到可重新生成的消息')
+      let uIdx = idx
+      if (msgs[idx]?.role !== 'user') {
+        uIdx = -1
+        for (let i = idx - 1; i >= 0; i -= 1) {
+          if (msgs[i]?.role === 'user') {
+            uIdx = i
+            break
+          }
+        }
+      }
+      if (uIdx < 0) throw new Error('未找到上一条用户提问，无法重新生成')
+      attachedAssets = Array.isArray(msgs[uIdx]?.asset_ids) ? msgs[uIdx].asset_ids.map(String).filter(Boolean) : []
+      const kept = msgs.slice(0, uIdx + 1)
+      kept.push({
+        id: assistantId,
+        role: 'assistant',
+        engine: 'api',
+        model,
+        reasoning_effort: String(payload.reasoning_effort || 'auto'),
+        status: 'streaming',
+        thinking: '',
+        thinking_done: false,
+        thinking_seconds: 0,
+        content: '',
+        tool_calls: [],
+        jobs: [],
+        stopped: false,
+        created_at: now,
+      })
+      session.messages = kept
+    } else if (turnAction === 'continue') {
+      let idx = msgs.findIndex((m) => String(m?.id || '') === targetMsgId && m?.role === 'assistant')
+      if (idx < 0) {
+        for (let i = msgs.length - 1; i >= 0; i -= 1) {
+          if (msgs[i]?.role === 'assistant') {
+            idx = i
+            break
+          }
+        }
+      }
+      if (idx < 0) throw new Error('未找到可继续生成的回复')
+      for (let i = idx - 1; i >= 0; i -= 1) {
+        if (msgs[i]?.role === 'user') {
+          attachedAssets = Array.isArray(msgs[i]?.asset_ids) ? msgs[i].asset_ids.map(String).filter(Boolean) : []
+          break
+        }
+      }
+      const kept = msgs.slice(0, idx + 1)
+      const targetA = kept[idx]
+      const rawPrev = String(targetA?.content || '')
+      continuePriorContent = rawPrev.trim() === '已停止生成' ? '' : rawPrev
+      continuePriorThinking = String(targetA?.thinking || '')
+      assistantId = String(targetA.id)
+      Object.assign(targetA, {
+        engine: 'api',
+        model,
+        reasoning_effort: String(payload.reasoning_effort || 'auto'),
+        status: 'streaming',
+        stopped: false,
+        is_error: false,
+        content: continuePriorContent,
+      })
+      session.messages = kept
+    } else {
+      msgs.push({ id: randomId().slice(0, 12), role: 'user', content: message, asset_ids: attachedAssets, created_at: now })
+      msgs.push({
+        id: assistantId,
+        role: 'assistant',
+        engine: 'api',
+        model,
+        reasoning_effort: String(payload.reasoning_effort || 'auto'),
+        status: 'streaming',
+        thinking: '',
+        thinking_done: false,
+        thinking_seconds: 0,
+        content: '',
+        tool_calls: [],
+        jobs: [],
+        stopped: false,
+        created_at: now,
+      })
+      session.messages = msgs
+    }
+
+    this.liveAgentSessions.set(sid, session)
+    await this.db.put('agent_sessions', JSON.parse(JSON.stringify(session)))
     const controller = new AbortController()
     this.agentAborters.set(sid, controller)
     void this.runBrowserAgentTurn(sid, assistantId, model, payload.connection_id, controller, Boolean(payload.auto_approve), {
@@ -3489,10 +3843,14 @@ class BrowserRuntime implements StudioRuntime {
       preferredImageConn: String(payload.preferred_image_connection_id || ''),
       preferredVideoModel: String(payload.preferred_video_model || ''),
       preferredVideoConn: String(payload.preferred_video_connection_id || ''),
+      attachedAssets,
+      isContinue,
+      continuePriorContent,
+      continuePriorThinking,
     }).finally(() => {
       if (this.agentAborters.get(sid) === controller) this.agentAborters.delete(sid)
     })
-    return session
+    return JSON.parse(JSON.stringify(session))
   }
 
   private async blobToDataUrl(blob: Blob): Promise<string> {
@@ -3518,20 +3876,59 @@ class BrowserRuntime implements StudioRuntime {
       preferredVideoModel?: string
       preferredVideoConn?: string
       attachedAssets?: string[]
+      isContinue?: boolean
+      continuePriorContent?: string
+      continuePriorThinking?: string
     } = {},
   ) {
-    const updateLive = async (patch: Record<string, any>) => {
-      const s = await this.db.get('agent_sessions', sessionId) as Record<string, any> | undefined
+    const getLiveSess = async () => {
+      let s = this.liveAgentSessions.get(sessionId)
+      if (!s) {
+        const fromDb = await this.db.get('agent_sessions', sessionId) as Record<string, any> | undefined
+        if (fromDb) {
+          s = fromDb
+          this.liveAgentSessions.set(sessionId, s)
+        }
+      }
+      return s
+    }
+
+    const pushLivePatch = (patch: Record<string, any>, flushDisk = false) => {
+      const s = this.liveAgentSessions.get(sessionId)
       if (!s) return
       const target = (s.messages || []).find((m: any) => m.id === assistantId)
       if (target) Object.assign(target, patch)
       s.updated_at = nowIso()
-      await this.db.put('agent_sessions', s)
+      this.emitAgentEvent(sessionId, {
+        type: 'message_patch',
+        session_id: sessionId,
+        session_status: String(s.status || 'running'),
+        message_id: assistantId,
+        patch: target
+          ? {
+              status: target.status || 'streaming',
+              thinking: target.thinking || '',
+              thinking_done: Boolean(target.thinking_done),
+              thinking_seconds: target.thinking_seconds || 0,
+              content: target.content || '',
+              tool_calls: Array.isArray(target.tool_calls) ? [...target.tool_calls] : [],
+              jobs: Array.isArray(target.jobs) ? [...target.jobs] : [],
+              stopped: Boolean(target.stopped),
+              is_error: Boolean(target.is_error),
+            }
+          : patch,
+      })
+      if (flushDisk) {
+        void this.flushPersistAgentSession(sessionId, s, true)
+      } else {
+        this.schedulePersistAgentSession(sessionId, s, 900)
+      }
     }
 
     try {
       const { connection, apiKey } = await this.resolveConnection(connectionId, model)
-      const session = await this.db.get('agent_sessions', sessionId) as Record<string, any>
+      const session = await getLiveSess()
+      if (!session) return
       const snap = await this.settingsSnapshot()
       const preferredImg = extra.preferredImageModel
         || (snap.keyring?.image_models || []).find((m: string) => ['gpt-image-2.6', 'gpt-image-2.5', 'gpt-image-2', 'seedream-5.5', 'nano-banana-pro'].includes(m))
@@ -3635,6 +4032,13 @@ class BrowserRuntime implements StudioRuntime {
           historyMsgs.push({ role: m.role === 'assistant' ? 'assistant' : 'user', content: String(m.content || '') })
         }
       }
+      if (extra.isContinue && extra.continuePriorContent) {
+        historyMsgs.push({ role: 'assistant', content: extra.continuePriorContent })
+        historyMsgs.push({
+          role: 'user',
+          content: '请紧接你上一条回答末尾截断处直接继续往下输出，不要重复前文已输出内容，不要加开头寒暄，若前文在代码块内中断请自然闭合或续写。',
+        })
+      }
       const messages: Array<Record<string, any>> = [
         {
           role: 'system',
@@ -3649,8 +4053,8 @@ class BrowserRuntime implements StudioRuntime {
       ]
       const createdJobs: Array<Record<string, any>> = []
       const traces: Array<Record<string, any>> = []
-      let accumulatedText = ''
-      let accumulatedThinking = ''
+      let accumulatedText = extra.isContinue ? String(extra.continuePriorContent || '') : ''
+      let accumulatedThinking = extra.isContinue ? String(extra.continuePriorThinking || '') : ''
 
       const effort = String(extra.reasoningEffort || 'auto').toLowerCase()
       for (let step = 0; step < 4; step += 1) {
@@ -3747,14 +4151,17 @@ class BrowserRuntime implements StudioRuntime {
               } catch {}
             }
             const nowMs = performance.now()
-            if (nowMs - lastFlush > 90) {
+            if (nowMs - lastFlush >= 16) {
               lastFlush = nowMs
-              await updateLive({
+              const joinedContent = (extra.isContinue && step === 0 && accumulatedText)
+                ? `${accumulatedText}${stepRaw}`
+                : [accumulatedText, stepRaw].filter(Boolean).join('\n\n')
+              pushLivePatch({
                 thinking: [accumulatedThinking, stepReasoning].filter(Boolean).join('\n\n'),
                 thinking_seconds: thinkStart ? Math.round((nowMs - thinkStart) / 100) / 10 : 0,
                 thinking_done: Boolean(stepRaw || toolAccum.size),
-                content: [accumulatedText, stepRaw].filter(Boolean).join('\n\n'),
-              })
+                content: joinedContent,
+              }, false)
             }
           }
         } else {
@@ -3770,7 +4177,11 @@ class BrowserRuntime implements StudioRuntime {
         controller.signal.removeEventListener('abort', onOuterAbort)
 
         if (stepReasoning) accumulatedThinking = [accumulatedThinking, stepReasoning].filter(Boolean).join('\n\n')
-        if (stepRaw.trim()) accumulatedText = [accumulatedText, stepRaw.trim()].filter(Boolean).join('\n\n')
+        if (stepRaw) {
+          accumulatedText = (extra.isContinue && step === 0 && accumulatedText)
+            ? `${accumulatedText}${stepRaw}`
+            : [accumulatedText, stepRaw.trim()].filter(Boolean).join('\n\n')
+        }
         const calls = [...toolAccum.entries()].sort((a, b) => a[0] - b[0]).map(([, v]) => ({
           ...v,
           id: v.id || `call_${randomId().slice(0, 8)}`,
@@ -3799,7 +4210,7 @@ class BrowserRuntime implements StudioRuntime {
           traces.push(traceEntry)
 
           if (!autoApprove && (fnName === 'generate_image' || fnName === 'generate_video')) {
-            const waitingSess = await this.db.get('agent_sessions', sessionId) as Record<string, any> | undefined
+            const waitingSess = await getLiveSess()
             if (waitingSess) {
               waitingSess.status = 'awaiting_approval'
               const tMsg = (waitingSess.messages || []).find((m: any) => m.id === assistantId)
@@ -3807,7 +4218,13 @@ class BrowserRuntime implements StudioRuntime {
                 tMsg.thinking_done = true
                 tMsg.tool_calls = [...traces]
               }
-              await this.db.put('agent_sessions', waitingSess)
+              const savedWait = await this.flushPersistAgentSession(sessionId, waitingSess, true)
+              this.emitAgentEvent(sessionId, {
+                type: 'full_session',
+                session_id: sessionId,
+                session_status: 'awaiting_approval',
+                session: savedWait,
+              })
             }
             const decisionPayload = await new Promise<any>((resolve) => {
               this.pendingApprovals.set(callId, { sessionId, resolve })
@@ -3819,24 +4236,24 @@ class BrowserRuntime implements StudioRuntime {
               args = { ...args, ...decisionPayload.arguments }
               traceEntry.arguments = args
             }
-            const resumedSess = await this.db.get('agent_sessions', sessionId) as Record<string, any> | undefined
+            const resumedSess = await getLiveSess()
             if (resumedSess && resumedSess.status !== 'running') {
               resumedSess.status = 'running'
               resumedSess.updated_at = nowIso()
-              await this.db.put('agent_sessions', resumedSess)
+              await this.flushPersistAgentSession(sessionId, resumedSess, true)
             }
             if (decisionPayload?.decision === 'reject') {
               traceEntry.status = 'rejected'
               const rejOut = { rejected: true, note: '用户取消了本次工具调用' }
               traceEntry.output = rejOut
-              await updateLive({ tool_calls: [...traces] })
+              pushLivePatch({ tool_calls: [...traces] }, true)
               messages.push({ role: 'tool', tool_call_id: callId, content: JSON.stringify(rejOut) })
               continue
             }
           }
 
           traceEntry.status = 'running'
-          await updateLive({ thinking_done: true, tool_calls: [...traces] })
+          pushLivePatch({ thinking_done: true, tool_calls: [...traces] }, true)
           let out: Record<string, any> = { error: 'unknown tool' }
           if (fnName === 'fetch_webpage' && args.url) {
             try {
@@ -3939,7 +4356,7 @@ class BrowserRuntime implements StudioRuntime {
           }
           traceEntry.status = out.error ? 'error' : 'done'
           traceEntry.output = out
-          await updateLive({ tool_calls: [...traces], jobs: [...createdJobs] })
+          pushLivePatch({ tool_calls: [...traces], jobs: [...createdJobs] }, true)
           messages.push({ role: 'tool', tool_call_id: callId, content: JSON.stringify(out) })
         }
 
@@ -3951,7 +4368,7 @@ class BrowserRuntime implements StudioRuntime {
         }
       }
 
-      const updated = await this.db.get('agent_sessions', sessionId) as Record<string, any> | undefined
+      const updated = await getLiveSess()
       if (!updated) return
       updated.status = 'idle'
       updated.updated_at = nowIso()
@@ -3966,10 +4383,16 @@ class BrowserRuntime implements StudioRuntime {
           jobs: createdJobs,
         })
       }
-      await this.db.put('agent_sessions', updated)
+      const savedDone = await this.flushPersistAgentSession(sessionId, updated, false)
+      this.emitAgentEvent(sessionId, {
+        type: 'full_session',
+        session_id: sessionId,
+        session_status: 'idle',
+        session: savedDone,
+      })
     } catch (error: any) {
       if (controller.signal.aborted || error?.name === 'AbortError') return
-      const updated = await this.db.get('agent_sessions', sessionId) as Record<string, any> | undefined
+      const updated = await getLiveSess()
       if (!updated) return
       updated.status = 'error'
       updated.updated_at = nowIso()
@@ -3991,7 +4414,13 @@ class BrowserRuntime implements StudioRuntime {
           content: target.content ? `${target.content}\n\n> 请求中断：${errText}` : `请求失败：${errText}`,
         })
       }
-      await this.db.put('agent_sessions', updated)
+      const savedErr = await this.flushPersistAgentSession(sessionId, updated, false)
+      this.emitAgentEvent(sessionId, {
+        type: 'full_session',
+        session_id: sessionId,
+        session_status: 'error',
+        session: savedErr,
+      })
     }
   }
 

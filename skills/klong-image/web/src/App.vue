@@ -179,19 +179,63 @@
                   v-for="sess in agentSessions"
                   :key="sess.id"
                   class="ka-session-item"
-                  :class="{ active: activeAgentSession?.id === sess.id }"
-                  @click="openAgentSession(sess.id)"
+                  :class="{ active: activeAgentSession?.id === sess.id, 'is-pinned': Boolean(sess.pinned) }"
+                  @click="renamingSessionId !== sess.id && openAgentSession(sess.id)"
                 >
                   <span v-if="sess.status === 'running'" class="ka-status-dot" style="flex-shrink: 0"></span>
-                  <span class="ka-session-title">{{ sess.title || '新对话' }}</span>
-                  <button
-                    type="button"
-                    class="ka-session-del"
-                    title="删除对话"
-                    @click.stop="deleteAgentSession(sess.id)"
+                  <Icon
+                    v-else-if="sess.pinned"
+                    icon="lucide:pin"
+                    width="12"
+                    height="12"
+                    class="ka-session-pin-indicator"
+                  />
+                  <input
+                    v-if="renamingSessionId === sess.id"
+                    v-model="renameSessionDraft"
+                    type="text"
+                    class="ka-session-rename-input"
+                    maxlength="48"
+                    @click.stop
+                    @keydown.enter.prevent="commitRenameAgentSession(sess)"
+                    @keydown.esc.stop.prevent="cancelRenameAgentSession"
+                    @blur="commitRenameAgentSession(sess)"
+                  />
+                  <span
+                    v-else
+                    class="ka-session-title"
+                    title="双击可重命名标题"
+                    @dblclick.stop="startRenameAgentSession(sess)"
                   >
-                    <Icon icon="lucide:trash-2" width="13" height="13" />
-                  </button>
+                    {{ sess.title || '新对话' }}
+                  </span>
+                  <div v-if="renamingSessionId !== sess.id" class="ka-session-actions" @click.stop>
+                    <button
+                      type="button"
+                      class="ka-session-act-btn"
+                      :class="{ 'is-pinned': Boolean(sess.pinned) }"
+                      :title="sess.pinned ? '取消置顶' : '置顶对话'"
+                      @click="togglePinAgentSession(sess)"
+                    >
+                      <Icon icon="lucide:pin" width="12" height="12" />
+                    </button>
+                    <button
+                      type="button"
+                      class="ka-session-act-btn"
+                      title="重命名标题"
+                      @click="startRenameAgentSession(sess)"
+                    >
+                      <Icon icon="lucide:pencil" width="12" height="12" />
+                    </button>
+                    <button
+                      type="button"
+                      class="ka-session-act-btn is-danger"
+                      title="删除对话"
+                      @click="deleteAgentSession(sess.id)"
+                    >
+                      <Icon icon="lucide:trash-2" width="12.5" height="12.5" />
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -215,7 +259,7 @@
               </button>
             </div>
 
-            <div ref="agentScrollEl" class="ka-agent-scroll">
+            <div ref="agentScrollEl" class="ka-agent-scroll" @click="retryModelMenuMsgId && (retryModelMenuMsgId = '')">
               <div class="ka-agent-column">
                 <!-- Empty State (Vertically Centered) -->
                 <div v-if="!activeAgentSession || !activeAgentSession.messages?.length" class="ka-agent-hero">
@@ -233,19 +277,94 @@
                 <!-- Left / Right Conversation Stream -->
                 <div v-else class="ka-chat-stream">
                   <template v-for="msg in activeAgentSession.messages" :key="msg.id">
-                    <!-- User Message (Right-Aligned Soft Rounded Bubble) -->
+                    <!-- User Message (Right-Aligned Soft Rounded Bubble + Inline Edit & Retract) -->
                     <div v-if="msg.role === 'user'" class="ka-msg-row is-user">
-                      <div v-if="msg.asset_ids?.length" class="ka-user-refs">
-                        <template v-for="aid in msg.asset_ids" :key="aid">
-                          <img
-                            v-if="assetById(aid)"
-                            :src="assetById(aid)?.url"
-                            alt="参考图"
-                            class="ka-user-ref-thumb"
-                          />
-                        </template>
+                      <div v-if="editingUserMsgId === msg.id" class="ka-user-edit-card">
+                        <div v-if="editingUserAssetIds.length" class="ka-user-refs" style="justify-content: flex-start">
+                          <div v-for="aid in editingUserAssetIds" :key="aid" class="ka-ref-tile" style="width: 44px; height: 44px">
+                            <img v-if="assetById(aid)" :src="assetById(aid)?.url" alt="参考图" />
+                            <button type="button" class="ka-ref-del" title="移除此附图" @click="removeEditingUserAsset(aid)">
+                              <Icon icon="lucide:x" width="10" height="10" />
+                            </button>
+                          </div>
+                        </div>
+                        <textarea
+                          v-model="editingUserText"
+                          class="ka-user-edit-textarea"
+                          rows="3"
+                          placeholder="修改提问内容，保存后将从此处重新生成…"
+                          @keydown.meta.enter.prevent="submitEditUserMessage(msg)"
+                          @keydown.ctrl.enter.prevent="submitEditUserMessage(msg)"
+                          @keydown.esc.stop.prevent="cancelEditUserMessage"
+                        ></textarea>
+                        <div class="ka-user-edit-foot">
+                          <small style="color: var(--st-text-3)">Ctrl/Cmd + Enter 重发</small>
+                          <div style="display: inline-flex; gap: 6px">
+                            <button type="button" class="ka-btn sm" @click="cancelEditUserMessage">取消</button>
+                            <button
+                              type="button"
+                              class="ka-btn sm primary"
+                              :disabled="!editingUserText.trim()"
+                              @click="submitEditUserMessage(msg)"
+                            >
+                              保存并重发
+                            </button>
+                          </div>
+                        </div>
                       </div>
-                      <div class="ka-user-bubble">{{ msg.content }}</div>
+                      <template v-else>
+                        <div v-if="msg.asset_ids?.length" class="ka-user-refs">
+                          <template v-for="aid in msg.asset_ids" :key="aid">
+                            <img
+                              v-if="assetById(aid)"
+                              :src="assetById(aid)?.url"
+                              alt="参考图"
+                              class="ka-user-ref-thumb"
+                            />
+                          </template>
+                        </div>
+                        <div class="ka-user-bubble">{{ msg.content }}</div>
+                        <div class="ka-msg-toolbar is-user-toolbar">
+                          <button
+                            type="button"
+                            class="ka-msg-act-btn"
+                            title="编辑此条消息并重新生成后续回复"
+                            @click="startEditUserMessage(msg)"
+                          >
+                            <Icon icon="lucide:pencil" width="12" height="12" />
+                            <span>编辑</span>
+                          </button>
+                          <button
+                            type="button"
+                            class="ka-msg-act-btn"
+                            title="撤回此轮发送并将文字与附图退回底部输入框"
+                            @click="retractUserMessage(msg)"
+                          >
+                            <Icon icon="lucide:corner-up-left" width="12" height="12" />
+                            <span>撤回</span>
+                          </button>
+                          <button
+                            type="button"
+                            class="ka-msg-act-btn"
+                            :class="{ 'is-copied': copiedChatMsgId === msg.id }"
+                            title="复制文本"
+                            @click="copyChatMessageText(msg)"
+                          >
+                            <Icon :icon="copiedChatMsgId === msg.id ? 'lucide:check' : 'lucide:copy'" width="12" height="12" />
+                            <span>{{ copiedChatMsgId === msg.id ? '已复制' : '复制' }}</span>
+                          </button>
+                          <button
+                            type="button"
+                            class="ka-msg-act-btn is-danger"
+                            :disabled="isAgentRunning"
+                            title="删除本轮提问与对应回复"
+                            @click="deleteChatMessage(msg, true)"
+                          >
+                            <Icon icon="lucide:trash-2" width="12" height="12" />
+                            <span>删除</span>
+                          </button>
+                        </div>
+                      </template>
                     </div>
 
                     <!-- Assistant Message (Left-Aligned 小恐龙 Agent Block) -->
@@ -535,6 +654,96 @@
                             </div>
                           </template>
                         </div>
+
+                        <!-- Assistant Turn Action Toolbar (Regenerate, Switch-Model Retry, Continue, Copy, Branch, Delete) -->
+                        <div v-if="msg.status !== 'streaming'" class="ka-msg-toolbar is-assistant-toolbar">
+                          <button
+                            type="button"
+                            class="ka-msg-act-btn"
+                            :disabled="isAgentRunning"
+                            title="使用当前模型重新生成本轮回复"
+                            @click="regenerateAssistantMessage(msg)"
+                          >
+                            <Icon icon="lucide:refresh-cw" width="12" height="12" />
+                            <span>重新生成</span>
+                          </button>
+
+                          <div v-if="retryModelOptions.length > 1" class="ka-retry-model-wrap">
+                            <button
+                              type="button"
+                              class="ka-msg-act-btn"
+                              :class="{ 'is-highlight': Boolean(msg.is_error || retryModelMenuMsgId === msg.id) }"
+                              :disabled="isAgentRunning"
+                              title="切换其他模型重跑本轮（适合 429 繁忙或效果对比）"
+                              @click.stop="toggleRetryModelMenu(msg.id)"
+                            >
+                              <Icon icon="lucide:chevrons-up-down" width="12" height="12" />
+                              <span>{{ msg.is_error ? '换模型重试' : '换模型' }}</span>
+                            </button>
+                            <div v-if="retryModelMenuMsgId === msg.id" class="ka-retry-model-popover" @click.stop>
+                              <div class="ka-retry-model-head">选择模型重跑此轮</div>
+                              <div class="ka-retry-model-list">
+                                <button
+                                  v-for="opt in retryModelOptions"
+                                  :key="String(opt.value)"
+                                  type="button"
+                                  class="ka-retry-model-item"
+                                  :class="{ active: opt.label === cleanMsgModelLabel(msg.model) }"
+                                  @click="regenerateWithModelOption(msg, opt)"
+                                >
+                                  <span class="ka-retry-model-name">{{ opt.label }}</span>
+                                  <small v-if="opt.group" class="ka-retry-model-group">{{ opt.group }}</small>
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+
+                          <button
+                            v-if="!msg.is_error && (msg.stopped || msg.content)"
+                            type="button"
+                            class="ka-msg-act-btn"
+                            :class="{ 'is-highlight': Boolean(msg.stopped) }"
+                            :disabled="isAgentRunning"
+                            title="紧接末尾中断或结尾处无缝继续往下生成"
+                            @click="continueAssistantMessage(msg)"
+                          >
+                            <Icon icon="lucide:fast-forward" width="12" height="12" />
+                            <span>继续生成</span>
+                          </button>
+
+                          <button
+                            v-if="msg.content"
+                            type="button"
+                            class="ka-msg-act-btn"
+                            :class="{ 'is-copied': copiedChatMsgId === msg.id }"
+                            title="复制整条 Markdown 回复"
+                            @click="copyChatMessageText(msg)"
+                          >
+                            <Icon :icon="copiedChatMsgId === msg.id ? 'lucide:check' : 'lucide:copy'" width="12" height="12" />
+                            <span>{{ copiedChatMsgId === msg.id ? '已复制' : '复制' }}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            class="ka-msg-act-btn"
+                            title="保留到此处为止的对话上下文，派生一条独立新分支对话"
+                            @click="branchFromChatMessage(msg)"
+                          >
+                            <Icon icon="lucide:git-branch" width="12" height="12" />
+                            <span>分支对话</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            class="ka-msg-act-btn is-danger"
+                            :disabled="isAgentRunning"
+                            title="从上下文中删除此条回复（已入库的作品文件不会丢失）"
+                            @click="deleteChatMessage(msg, false)"
+                          >
+                            <Icon icon="lucide:trash-2" width="12" height="12" />
+                            <span>删除</span>
+                          </button>
+                        </div>
                       </div>
                     </div>
                   </template>
@@ -542,8 +751,30 @@
               </div>
             </div>
 
-            <!-- Floating Bottom Composer Card (+ 新对话 & Stop Button Inside) -->
+            <!-- Floating Bottom Composer Card (+ Slash Command Menu, 新对话 & Stop Button Inside) -->
             <div class="ka-composer-dock">
+              <Transition name="ka-dialog">
+                <div v-if="slashMenuVisible" class="ka-slash-popover" role="listbox" aria-label="快捷创作指令">
+                  <div class="ka-slash-head">
+                    <span>快捷指令（↑↓ 选择，Enter 填入，Esc 关闭）</span>
+                  </div>
+                  <button
+                    v-for="(cmd, sIdx) in filteredSlashCommands"
+                    :key="cmd.cmd"
+                    type="button"
+                    class="ka-slash-item"
+                    :class="{ active: sIdx === slashMenuIndex }"
+                    @mouseenter="slashMenuIndex = sIdx"
+                    @mousedown.prevent="applySlashCommand(cmd)"
+                  >
+                    <span class="ka-slash-icon"><Icon :icon="cmd.icon" width="14" height="14" /></span>
+                    <div class="ka-slash-meta">
+                      <strong>{{ cmd.cmd }}</strong>
+                      <small>{{ cmd.desc }}</small>
+                    </div>
+                  </button>
+                </div>
+              </Transition>
               <input
                 ref="agentFileInput"
                 type="file"
@@ -617,7 +848,7 @@
                     ref="agentInputEl"
                     v-model="agentDraft"
                     class="ka-composer-input"
-                    placeholder="直接提问、粘贴/拖入图片识图，或描述要生成的画面与镜头意图…"
+                    placeholder="输入 / 呼出快捷创作指令，粘贴/拖入图片识图，或直接描述画面与镜头意图…"
                     @input="resizeAgentComposer"
                     @keydown="onAgentKeydown"
                   ></textarea>
@@ -3163,6 +3394,7 @@ import {
   deriveSmartJobTitle,
   registerEphemeralMediaBlob,
   releaseEphemeralMediaRefs,
+  type AgentStreamEvent,
   type RuntimeMode,
   type StudioRuntime,
 } from './studioRuntime'
@@ -5601,7 +5833,7 @@ async function handleApproveToolCall(payload: { callId: string; decision: 'appro
     }
     if (sess.status === 'running') {
       sendingAgent.value = true
-      void pollAgentSession(sid)
+      void subscribeToAgentSession(sid)
     } else {
       sendingAgent.value = false
       await Promise.all([loadAgentSessions(), loadJobHistory(true), loadBoardAssets()])
@@ -7627,9 +7859,12 @@ async function loadAgentSessions() {
 }
 
 function startNewAgentSession() {
-  if (agentPollTimer) clearTimeout(agentPollTimer)
+  stopAgentStreamClient()
+  resetStreamSmoothBuffer()
   sendingAgent.value = false
   activeAgentSession.value = null
+  editingUserMsgId.value = ''
+  retryModelMenuMsgId.value = ''
   agentAssetPickerOpen.value = false
   agentInspectorOpen.value = false
   if (typeof window !== 'undefined' && window.innerWidth <= 960) {
@@ -7735,7 +7970,118 @@ async function deleteQuickReferenceAsset(asset: Record<string, any>) {
   }
 }
 
+type SlashCommandOption = {
+  cmd: string
+  keywords: string
+  icon: string
+  desc: string
+  template: string
+}
+
+const AGENT_SLASH_COMMANDS: SlashCommandOption[] = [
+  { cmd: '/生图', keywords: 'image draw 图 画 海报', icon: 'lucide:image', desc: '调用图像模型生成高清画作', template: '请调用生图工具生成画面：' },
+  { cmd: '/四图并发', keywords: 'batch 4 多图 并发 方案', icon: 'lucide:layout-grid', desc: '一次并发生成 4 张不同构图方案', template: '请调用生图工具并发生成 4 张（count=4）：' },
+  { cmd: '/动图GIF', keywords: 'gif 动图 表情包 循环', icon: 'lucide:film', desc: '使用 GPT-Image 2.6 生成循环 GIF 动图', template: '请使用 gpt-image-2.6 生成 GIF 循环动图（output_format="gif"）：' },
+  { cmd: '/矢量SVG', keywords: 'svg 矢量 logo 图标', icon: 'lucide:wand-sparkles', desc: '使用 GPT-Image 2.6 生成可缩放 SVG 矢量图', template: '请使用 gpt-image-2.6 生成 SVG 矢量图标或插画（output_format="svg"）：' },
+  { cmd: '/转视频', keywords: 'video 视频 运镜 动画', icon: 'lucide:clapperboard', desc: '调用视频模型创作运镜短片', template: '请调用视频生成工具创作视频：' },
+  { cmd: '/润色提示词', keywords: 'prompt 提示词 扩写 润色', icon: 'lucide:sparkles', desc: '将简单想法扩写为专业生图与视频运镜提示词', template: '请帮我将以下画面想法扩写润色为高质量 AI 生图与视频运镜提示词（先输出提示词方案，暂不直接调用生成）：' },
+  { cmd: '/联网搜索', keywords: 'search web 搜索 联网 资讯', icon: 'lucide:search', desc: '实时检索最新网页信息并整理要点', template: '请联网搜索并整理最新信息：' },
+]
+
+const slashMenuIndex = ref(0)
+const slashDismissedDraft = ref('')
+const renamingSessionId = ref('')
+const renameSessionDraft = ref('')
+const editingUserMsgId = ref('')
+const editingUserText = ref('')
+const editingUserAssetIds = ref<string[]>([])
+const copiedChatMsgId = ref('')
+const retryModelMenuMsgId = ref('')
+let copiedChatMsgTimer: ReturnType<typeof setTimeout> | null = null
+
+const filteredSlashCommands = computed<SlashCommandOption[]>(() => {
+  const raw = agentDraft.value
+  if (!raw.startsWith('/') || raw === slashDismissedDraft.value) return []
+  if (/[\s\n]/.test(raw)) return []
+  const kw = raw.slice(1).trim().toLowerCase()
+  if (!kw) return AGENT_SLASH_COMMANDS
+  return AGENT_SLASH_COMMANDS.filter((item) => (
+    item.cmd.toLowerCase().includes(kw)
+    || item.keywords.toLowerCase().includes(kw)
+    || item.desc.toLowerCase().includes(kw)
+  ))
+})
+
+const slashMenuVisible = computed(() => !isAgentRunning.value && filteredSlashCommands.value.length > 0)
+
+watch(filteredSlashCommands, (list) => {
+  if (slashMenuIndex.value >= list.length) slashMenuIndex.value = 0
+})
+
+watch(agentDraft, (val) => {
+  if (slashDismissedDraft.value && val !== slashDismissedDraft.value) {
+    slashDismissedDraft.value = ''
+  }
+})
+
+function applySlashCommand(cmd: SlashCommandOption) {
+  agentDraft.value = cmd.template
+  slashDismissedDraft.value = ''
+  void nextTick(() => {
+    resizeAgentComposer()
+    const el = agentInputEl.value
+    if (el) {
+      el.focus()
+      const end = el.value.length
+      el.setSelectionRange(end, end)
+    }
+  })
+}
+
+const retryModelOptions = computed<SelectOption[]>(() => (
+  agentEngine.value === 'api' ? agentModelSelectOptions.value : cliModelSelectOptions.value
+))
+
+function toggleRetryModelMenu(msgId: string) {
+  retryModelMenuMsgId.value = retryModelMenuMsgId.value === msgId ? '' : msgId
+}
+
 function onAgentKeydown(event: KeyboardEvent) {
+  if (slashMenuVisible.value) {
+    const list = filteredSlashCommands.value
+    if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      slashMenuIndex.value = (slashMenuIndex.value + 1) % list.length
+      return
+    }
+    if (event.key === 'ArrowUp') {
+      event.preventDefault()
+      slashMenuIndex.value = (slashMenuIndex.value - 1 + list.length) % list.length
+      return
+    }
+    if ((event.key === 'Enter' || event.key === 'Tab') && !event.shiftKey && !event.isComposing) {
+      event.preventDefault()
+      const picked = list[slashMenuIndex.value] || list[0]
+      if (picked) applySlashCommand(picked)
+      return
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      slashDismissedDraft.value = agentDraft.value
+      return
+    }
+  }
+  if (event.key === 'ArrowUp' && !agentDraft.value && !event.isComposing) {
+    const msgs = activeAgentSession.value?.messages || []
+    for (let i = msgs.length - 1; i >= 0; i -= 1) {
+      if (msgs[i]?.role === 'user' && String(msgs[i]?.content || '').trim()) {
+        event.preventDefault()
+        agentDraft.value = String(msgs[i].content)
+        void nextTick(() => resizeAgentComposer())
+        return
+      }
+    }
+  }
   if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
     event.preventDefault()
     if (!isAgentRunning.value && agentDraft.value.trim()) submitAgentTurn()
@@ -7749,6 +8095,7 @@ function submitAgentTurn() {
   agentDraft.value = ''
   agentAttachedAssets.value = []
   agentAssetPickerOpen.value = false
+  retryModelMenuMsgId.value = ''
   void nextTick(() => {
     if (agentInputEl.value) agentInputEl.value.style.height = ''
   })
@@ -7758,7 +8105,11 @@ function submitAgentTurn() {
 function scrollAgentToBottom(smooth = true) {
   const el = agentScrollEl.value
   if (!el) return
-  el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' })
+  if (!smooth) {
+    el.scrollTop = el.scrollHeight
+    return
+  }
+  el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
 }
 
 function isNearBottom() {
@@ -7767,20 +8118,218 @@ function isNearBottom() {
   return el.scrollHeight - el.scrollTop - el.clientHeight < 140
 }
 
+let agentStreamUnsub: (() => void) | null = null
+let streamRafId = 0
+const streamSmoothBuffer = {
+  sessionId: '',
+  messageId: '',
+  targetContent: '',
+  shownContent: '',
+  targetThinking: '',
+  shownThinking: '',
+}
+
+function stopAgentStreamClient() {
+  if (agentStreamUnsub) {
+    agentStreamUnsub()
+    agentStreamUnsub = null
+  }
+  if (streamRafId) {
+    window.cancelAnimationFrame(streamRafId)
+    streamRafId = 0
+  }
+  if (agentPollTimer) {
+    clearTimeout(agentPollTimer)
+    agentPollTimer = undefined
+  }
+}
+
+function resetStreamSmoothBuffer() {
+  streamSmoothBuffer.sessionId = ''
+  streamSmoothBuffer.messageId = ''
+  streamSmoothBuffer.targetContent = ''
+  streamSmoothBuffer.shownContent = ''
+  streamSmoothBuffer.targetThinking = ''
+  streamSmoothBuffer.shownThinking = ''
+}
+
+function stepStreamSmoothFrame() {
+  streamRafId = 0
+  const sess = activeAgentSession.value
+  if (!sess || sess.id !== streamSmoothBuffer.sessionId) return
+  const msg = (sess.messages || []).find((m: any) => m.id === streamSmoothBuffer.messageId)
+  if (!msg) return
+  const stick = isNearBottom()
+  let needsMore = false
+
+  const tTarget = streamSmoothBuffer.targetThinking
+  if (streamSmoothBuffer.shownThinking !== tTarget) {
+    if (!tTarget.startsWith(streamSmoothBuffer.shownThinking)) {
+      streamSmoothBuffer.shownThinking = tTarget
+    } else {
+      const rem = tTarget.length - streamSmoothBuffer.shownThinking.length
+      const step = Math.max(3, Math.ceil(rem * 0.34))
+      streamSmoothBuffer.shownThinking = tTarget.slice(0, streamSmoothBuffer.shownThinking.length + step)
+    }
+    msg.thinking = streamSmoothBuffer.shownThinking
+    if (streamSmoothBuffer.shownThinking.length < tTarget.length) needsMore = true
+  }
+
+  const cTarget = streamSmoothBuffer.targetContent
+  if (streamSmoothBuffer.shownContent !== cTarget) {
+    if (!cTarget.startsWith(streamSmoothBuffer.shownContent)) {
+      streamSmoothBuffer.shownContent = cTarget
+    } else {
+      const rem = cTarget.length - streamSmoothBuffer.shownContent.length
+      const step = Math.max(2, Math.ceil(rem * 0.28))
+      streamSmoothBuffer.shownContent = cTarget.slice(0, streamSmoothBuffer.shownContent.length + step)
+    }
+    msg.content = streamSmoothBuffer.shownContent
+    if (streamSmoothBuffer.shownContent.length < cTarget.length) needsMore = true
+  }
+
+  if (stick) scrollAgentToBottom(false)
+  if (needsMore && msg.status === 'streaming') {
+    streamRafId = window.requestAnimationFrame(stepStreamSmoothFrame)
+  }
+}
+
+function ensureStreamRaf() {
+  if (!streamRafId && typeof window !== 'undefined') {
+    streamRafId = window.requestAnimationFrame(stepStreamSmoothFrame)
+  }
+}
+
+function syncJobsFromSession(sess: Record<string, any>) {
+  for (const msg of sess.messages || []) {
+    for (const jref of msg.jobs || []) {
+      if (jref?.id) {
+        if (!agentJobsById[jref.id]) void refreshAgentJobCard(jref.id)
+        else if (['queued', 'running'].includes(agentJobsById[jref.id].status)) startPollingJob(jref.id)
+      }
+    }
+  }
+}
+
+function applyFullSessionUpdate(sess: Record<string, any>, shouldStick: boolean) {
+  const cur = activeAgentSession.value
+  if (!cur || cur.id !== sess.id) {
+    activeAgentSession.value = sess
+  } else {
+    cur.title = sess.title
+    cur.pinned = sess.pinned
+    cur.status = sess.status
+    cur.model = sess.model
+    cur.engine = sess.engine
+    cur.reasoning_effort = sess.reasoning_effort
+    cur.updated_at = sess.updated_at
+    const incomingMsgs: Array<Record<string, any>> = Array.isArray(sess.messages) ? sess.messages : []
+    const curMsgs: Array<Record<string, any>> = Array.isArray(cur.messages) ? cur.messages : []
+    if (curMsgs.length === incomingMsgs.length && curMsgs.every((m, idx) => m.id === incomingMsgs[idx]?.id)) {
+      incomingMsgs.forEach((im, idx) => Object.assign(curMsgs[idx], im))
+    } else {
+      cur.messages = incomingMsgs
+    }
+  }
+  syncJobsFromSession(sess)
+  if (shouldStick) void nextTick(() => scrollAgentToBottom(false))
+}
+
+async function finishAgentStreamLifecycle(status: string, shouldStick: boolean) {
+  stopAgentStreamClient()
+  resetStreamSmoothBuffer()
+  if (status === 'awaiting_approval') {
+    sendingAgent.value = false
+    agentInspectorOpen.value = true
+    await loadAgentSessions()
+    if (shouldStick) void nextTick(() => scrollAgentToBottom(true))
+    return
+  }
+  sendingAgent.value = false
+  await Promise.all([loadAgentSessions(), loadJobHistory(true), loadBoardAssets()])
+  if (shouldStick) void nextTick(() => scrollAgentToBottom(false))
+  setTimeout(() => {
+    void loadAgentSessions()
+  }, 2400)
+}
+
+async function subscribeToAgentSession(sessionId: string) {
+  stopAgentStreamClient()
+  resetStreamSmoothBuffer()
+  const rt = await getRuntime()
+  agentStreamUnsub = rt.subscribeAgentSession(sessionId, (ev: AgentStreamEvent) => {
+    if (ev.type === 'stream_error') {
+      stopAgentStreamClient()
+      void pollAgentSession(sessionId)
+      return
+    }
+    const shouldStick = isNearBottom()
+    if (ev.type === 'message_patch' && ev.message_id && ev.patch) {
+      const cur = activeAgentSession.value
+      if (!cur || cur.id !== sessionId) return
+      if (ev.session_status) cur.status = ev.session_status
+      const target = (cur.messages || []).find((m: any) => m.id === ev.message_id)
+      if (!target) return
+      if (streamSmoothBuffer.sessionId !== sessionId || streamSmoothBuffer.messageId !== ev.message_id) {
+        streamSmoothBuffer.sessionId = sessionId
+        streamSmoothBuffer.messageId = ev.message_id
+        streamSmoothBuffer.shownContent = String(target.content || '')
+        streamSmoothBuffer.shownThinking = String(target.thinking || '')
+      }
+      streamSmoothBuffer.targetContent = String(ev.patch.content ?? target.content ?? '')
+      streamSmoothBuffer.targetThinking = String(ev.patch.thinking ?? target.thinking ?? '')
+      const { content: _c, thinking: _t, ...metaPatch } = ev.patch
+      Object.assign(target, metaPatch)
+      if (Array.isArray(metaPatch.jobs)) {
+        for (const jref of metaPatch.jobs) {
+          if (jref?.id && !agentJobsById[jref.id]) void refreshAgentJobCard(jref.id)
+        }
+      }
+      if (target.status !== 'streaming') {
+        target.content = streamSmoothBuffer.targetContent
+        target.thinking = streamSmoothBuffer.targetThinking
+        if (shouldStick) void nextTick(() => scrollAgentToBottom(false))
+      } else {
+        ensureStreamRaf()
+      }
+      if (ev.session_status && ev.session_status !== 'running') {
+        target.content = streamSmoothBuffer.targetContent
+        target.thinking = streamSmoothBuffer.targetThinking
+        void finishAgentStreamLifecycle(ev.session_status, shouldStick)
+      }
+      return
+    }
+    if (ev.type === 'full_session' && ev.session) {
+      if (streamRafId) {
+        window.cancelAnimationFrame(streamRafId)
+        streamRafId = 0
+      }
+      if (activeAgentSession.value?.id === sessionId) {
+        applyFullSessionUpdate(ev.session, shouldStick)
+      }
+      const st = String(ev.session_status || ev.session.status || 'idle')
+      if (st !== 'running') {
+        void finishAgentStreamLifecycle(st, shouldStick)
+      }
+    }
+  })
+}
+
 async function stopAgentTurn() {
   const sid = activeAgentSession.value?.id
   if (!sid) {
     sendingAgent.value = false
     return
   }
-  if (agentPollTimer) clearTimeout(agentPollTimer)
+  stopAgentStreamClient()
+  resetStreamSmoothBuffer()
   try {
     const sess = await api(`/api/agent/sessions/${sid}/cancel`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: '{}',
     })
-    if (sess?.messages) activeAgentSession.value = sess
+    if (sess?.messages) applyFullSessionUpdate(sess, false)
     sendingAgent.value = false
     await loadAgentSessions()
   } catch (error: any) {
@@ -7791,7 +8340,10 @@ async function stopAgentTurn() {
 
 async function openAgentSession(sessionId: string) {
   try {
-    if (agentPollTimer) clearTimeout(agentPollTimer)
+    stopAgentStreamClient()
+    resetStreamSmoothBuffer()
+    editingUserMsgId.value = ''
+    retryModelMenuMsgId.value = ''
     if (typeof window !== 'undefined' && window.innerWidth <= 960) {
       agentSidebarOpen.value = false
     }
@@ -7811,13 +8363,9 @@ async function openAgentSession(sessionId: string) {
       }
     }
     sendingAgent.value = sess.status === 'running'
-    for (const msg of sess.messages || []) {
-      for (const jref of msg.jobs || []) {
-        if (jref.id) void refreshAgentJobCard(jref.id)
-      }
-    }
+    syncJobsFromSession(sess)
     void nextTick(() => scrollAgentToBottom(false))
-    if (sess.status === 'running') void pollAgentSession(sessionId)
+    if (sess.status === 'running') void subscribeToAgentSession(sessionId)
   } catch (error: any) {
     showToast('error', error.message)
   }
@@ -7825,7 +8373,10 @@ async function openAgentSession(sessionId: string) {
 
 async function deleteAgentSession(sessionId: string) {
   try {
-    if (activeAgentSession.value?.id === sessionId && agentPollTimer) clearTimeout(agentPollTimer)
+    if (activeAgentSession.value?.id === sessionId) {
+      stopAgentStreamClient()
+      resetStreamSmoothBuffer()
+    }
     await api(`/api/agent/sessions/${sessionId}/delete`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
     if (activeAgentSession.value?.id === sessionId) {
       activeAgentSession.value = null
@@ -7837,6 +8388,222 @@ async function deleteAgentSession(sessionId: string) {
   }
 }
 
+function startRenameAgentSession(sess: Record<string, any>) {
+  renamingSessionId.value = String(sess.id)
+  renameSessionDraft.value = String(sess.title || '新对话')
+  void nextTick(() => {
+    const input = document.querySelector<HTMLInputElement>('.ka-session-rename-input')
+    input?.focus()
+    input?.select()
+  })
+}
+
+function cancelRenameAgentSession() {
+  renamingSessionId.value = ''
+  renameSessionDraft.value = ''
+}
+
+async function commitRenameAgentSession(sess: Record<string, any>) {
+  if (renamingSessionId.value !== sess.id) return
+  const clean = renameSessionDraft.value.trim().slice(0, 48)
+  renamingSessionId.value = ''
+  if (!clean || clean === String(sess.title || '').trim()) return
+  try {
+    const res = await api(`/api/agent/sessions/${sess.id}/mutate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'rename', title: clean }),
+    })
+    sess.title = clean
+    if (activeAgentSession.value && activeAgentSession.value.id === sess.id && res?.session) {
+      activeAgentSession.value.title = res.session.title
+    }
+    await loadAgentSessions()
+  } catch (error: any) {
+    showToast('error', error.message)
+  }
+}
+
+async function togglePinAgentSession(sess: Record<string, any>) {
+  try {
+    const res = await api(`/api/agent/sessions/${sess.id}/mutate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'pin' }),
+    })
+    if (activeAgentSession.value && activeAgentSession.value.id === sess.id && res?.session) {
+      activeAgentSession.value.pinned = res.session.pinned
+    }
+    await loadAgentSessions()
+  } catch (error: any) {
+    showToast('error', error.message)
+  }
+}
+
+function startEditUserMessage(msg: Record<string, any>) {
+  editingUserMsgId.value = String(msg.id)
+  editingUserText.value = String(msg.content || '')
+  editingUserAssetIds.value = Array.isArray(msg.asset_ids) ? msg.asset_ids.map(String) : []
+  void nextTick(() => {
+    const el = document.querySelector<HTMLTextAreaElement>('.ka-user-edit-textarea')
+    el?.focus()
+  })
+}
+
+function cancelEditUserMessage() {
+  editingUserMsgId.value = ''
+  editingUserText.value = ''
+  editingUserAssetIds.value = []
+}
+
+function removeEditingUserAsset(assetId: string) {
+  editingUserAssetIds.value = editingUserAssetIds.value.filter((id) => id !== assetId)
+}
+
+async function submitEditUserMessage(msg: Record<string, any>) {
+  const clean = editingUserText.value.trim()
+  if (!clean) return
+  const targetId = String(msg.id)
+  const assetIds = [...editingUserAssetIds.value]
+  cancelEditUserMessage()
+  await sendAgentMessage({
+    message: clean,
+    assetIds,
+    turnAction: 'edit',
+    targetMessageId: targetId,
+  })
+}
+
+async function retractUserMessage(msg: Record<string, any>) {
+  const sid = activeAgentSession.value?.id
+  if (!sid) return
+  try {
+    stopAgentStreamClient()
+    resetStreamSmoothBuffer()
+    const res = await api(`/api/agent/sessions/${sid}/mutate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'truncate_from', message_id: msg.id }),
+    })
+    sendingAgent.value = false
+    if (res?.session) activeAgentSession.value = res.session
+    const ret = res?.retracted || {}
+    if (ret.content) agentDraft.value = String(ret.content)
+    if (Array.isArray(ret.asset_ids) && ret.asset_ids.length) {
+      const restored = ret.asset_ids
+        .map((id: string) => assetById(String(id)))
+        .filter(Boolean)
+      if (restored.length) agentAttachedAssets.value = restored
+    }
+    await loadAgentSessions()
+    void nextTick(() => {
+      resizeAgentComposer()
+      agentInputEl.value?.focus()
+    })
+    showToast('info', '已撤回该轮对话并回填至输入框')
+  } catch (error: any) {
+    showToast('error', error.message)
+  }
+}
+
+async function copyChatMessageText(msg: Record<string, any>) {
+  const text = String(msg?.content || '').trim()
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+    copiedChatMsgId.value = String(msg.id)
+    if (copiedChatMsgTimer) clearTimeout(copiedChatMsgTimer)
+    copiedChatMsgTimer = setTimeout(() => {
+      if (copiedChatMsgId.value === String(msg.id)) copiedChatMsgId.value = ''
+    }, 1800)
+    showToast('success', '已复制消息内容')
+  } catch {
+    copyPrompt(text)
+  }
+}
+
+async function deleteChatMessage(msg: Record<string, any>, pair = false) {
+  const sid = activeAgentSession.value?.id
+  if (!sid || isAgentRunning.value) return
+  try {
+    const res = await api(`/api/agent/sessions/${sid}/mutate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'delete_message', message_id: msg.id, pair }),
+    })
+    if (res?.session) activeAgentSession.value = res.session
+    await loadAgentSessions()
+    showToast('info', pair ? '已删除该轮问答' : '已删除该条回复')
+  } catch (error: any) {
+    showToast('error', error.message)
+  }
+}
+
+async function branchFromChatMessage(msg: Record<string, any>) {
+  const sid = activeAgentSession.value?.id
+  if (!sid) return
+  try {
+    const res = await api(`/api/agent/sessions/${sid}/mutate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'branch_from', message_id: msg.id }),
+    })
+    if (res?.session) {
+      stopAgentStreamClient()
+      resetStreamSmoothBuffer()
+      sendingAgent.value = false
+      activeAgentSession.value = res.session
+      syncJobsFromSession(res.session)
+      await loadAgentSessions()
+      showToast('success', `已从此处创建分支对话「${res.session.title}」`)
+    }
+  } catch (error: any) {
+    showToast('error', error.message)
+  }
+}
+
+async function regenerateAssistantMessage(
+  msg: Record<string, any>,
+  overrideModel?: { model: string; connectionId?: string },
+) {
+  if (isAgentRunning.value) return
+  retryModelMenuMsgId.value = ''
+  if (overrideModel) {
+    if (agentEngine.value === 'api') {
+      agentModel.value = overrideModel.model
+      if (overrideModel.connectionId) agentConnectionId.value = overrideModel.connectionId
+    } else {
+      cliAgentModel.value = overrideModel.model
+    }
+  }
+  await sendAgentMessage({
+    message: '',
+    assetIds: [],
+    turnAction: 'regenerate',
+    targetMessageId: String(msg.id),
+  })
+}
+
+function regenerateWithModelOption(msg: Record<string, any>, opt: SelectOption) {
+  if (agentEngine.value === 'api') {
+    const { connectionId, model } = decodeScopedModel(opt.value)
+    void regenerateAssistantMessage(msg, { model, connectionId })
+  } else {
+    void regenerateAssistantMessage(msg, { model: String(opt.value) })
+  }
+}
+
+async function continueAssistantMessage(msg: Record<string, any>) {
+  if (isAgentRunning.value) return
+  retryModelMenuMsgId.value = ''
+  await sendAgentMessage({
+    message: '',
+    assetIds: [],
+    turnAction: 'continue',
+    targetMessageId: String(msg.id),
+  })
+}
+
 async function refreshAgentJobCard(jobId: string) {
   try {
     const j = await api(`/api/jobs/${jobId}`)
@@ -7845,7 +8612,12 @@ async function refreshAgentJobCard(jobId: string) {
   } catch {}
 }
 
-async function sendAgentMessage(payload: { message: string; assetIds: string[] }) {
+async function sendAgentMessage(payload: {
+  message: string
+  assetIds: string[]
+  turnAction?: 'send' | 'edit' | 'regenerate' | 'continue'
+  targetMessageId?: string
+}) {
   if (agentEngine.value === 'api') {
     if (!hasAnyReadyKey.value) {
       openSettings('connections')
@@ -7865,12 +8637,17 @@ async function sendAgentMessage(payload: { message: string; assetIds: string[] }
     }
   }
   try {
+    stopAgentStreamClient()
+    resetStreamSmoothBuffer()
     sendingAgent.value = true
+    const turnAction = payload.turnAction || 'send'
     const sess = await api('/api/agent/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         session_id: activeAgentSession.value?.id || '',
+        turn_action: turnAction,
+        ...(payload.targetMessageId ? { target_message_id: payload.targetMessageId } : {}),
         engine: agentEngine.value,
         model: agentEngine.value === 'api' ? agentModel.value : (cliAgentModel.value || activeCliRuntime.value?.default_model || ''),
         reasoning_effort: agentReasoningEffort.value || 'auto',
@@ -7886,8 +8663,10 @@ async function sendAgentMessage(payload: { message: string; assetIds: string[] }
     })
     activeAgentSession.value = sess
     await loadAgentSessions()
-    void nextTick(() => scrollAgentToBottom(true))
-    void pollAgentSession(sess.id)
+    if (turnAction !== 'continue') {
+      void nextTick(() => scrollAgentToBottom(true))
+    }
+    void subscribeToAgentSession(sess.id)
   } catch (error: any) {
     showToast('error', error.message)
     sendingAgent.value = false
@@ -7899,36 +8678,14 @@ async function pollAgentSession(sessionId: string) {
     const shouldStick = isNearBottom()
     const sess = await api(`/api/agent/sessions/${sessionId}`)
     if (activeAgentSession.value?.id === sessionId) {
-      activeAgentSession.value = sess
-      if (shouldStick) void nextTick(() => scrollAgentToBottom(false))
-    }
-    for (const msg of sess.messages || []) {
-      for (const jref of msg.jobs || []) {
-        if (jref.id) {
-          if (!agentJobsById[jref.id]) void refreshAgentJobCard(jref.id)
-          else if (['queued', 'running'].includes(agentJobsById[jref.id].status)) startPollingJob(jref.id)
-        }
-      }
+      applyFullSessionUpdate(sess, shouldStick)
     }
     if (sess.status === 'running') {
       if (agentPollTimer) clearTimeout(agentPollTimer)
-      agentPollTimer = setTimeout(() => void pollAgentSession(sessionId), 160)
+      agentPollTimer = setTimeout(() => void pollAgentSession(sessionId), 120)
       return
     }
-    if (sess.status === 'awaiting_approval') {
-      sendingAgent.value = false
-      agentInspectorOpen.value = true
-      await loadAgentSessions()
-      if (shouldStick) void nextTick(() => scrollAgentToBottom(true))
-      return
-    }
-    sendingAgent.value = false
-    await Promise.all([loadAgentSessions(), loadJobHistory(true), loadBoardAssets()])
-    if (shouldStick) void nextTick(() => scrollAgentToBottom(true))
-    // Refresh session list again shortly after turn completes to pick up async LLM-summarized title
-    setTimeout(() => {
-      void loadAgentSessions()
-    }, 2600)
+    await finishAgentStreamLifecycle(String(sess.status || 'idle'), shouldStick)
   } catch {
     sendingAgent.value = false
   }
@@ -8668,6 +9425,7 @@ function onKeydown(event: KeyboardEvent) {
     }
   }
   if (event.key !== 'Escape') return
+  if (retryModelMenuMsgId.value) { retryModelMenuMsgId.value = ''; return }
   if (confirmation.value) resolveConfirmation(false)
   else if (canvasComposerOpen.value) canvasComposerOpen.value = false
   else if (connectionOpen.value) closeConnection()
@@ -8738,7 +9496,7 @@ onUnmounted(() => {
   window.removeEventListener('paste', onPasteImages)
   window.removeEventListener('resize', onWindowResize)
   observer?.disconnect()
-  if (agentPollTimer) clearTimeout(agentPollTimer)
+  stopAgentStreamClient()
   if (elapsedTickTimer) clearInterval(elapsedTickTimer)
   clearInputImages()
   clearVideoImageQueue()

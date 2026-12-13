@@ -216,24 +216,59 @@ export function extractActiveThinkingHeadline(raw: string): string {
   return tail.length > 22 ? `${tail.slice(0, 21)}…` : tail
 }
 
+const MAX_RENDERED_HTML_CACHE = 360
+const completedMarkdownHtmlCache = new Map<string, string>()
+const completedThinkingHtmlCache = new Map<string, string>()
+
+function getCachedHtml(cache: Map<string, string>, key: string): string | undefined {
+  const hit = cache.get(key)
+  if (hit !== undefined) {
+    cache.delete(key)
+    cache.set(key, hit)
+  }
+  return hit
+}
+
+function setCachedHtml(cache: Map<string, string>, key: string, html: string) {
+  if (key.length > 60_000) return
+  if (cache.size >= MAX_RENDERED_HTML_CACHE) {
+    const oldest = cache.keys().next().value
+    if (oldest !== undefined) cache.delete(oldest)
+  }
+  cache.set(key, html)
+}
+
 export function renderThinkingHtml(raw: string, isStreaming = false): string {
   const normalized = normalizeThinkingMarkdown(raw)
   if (!normalized) return ''
+  if (!isStreaming) {
+    const cached = getCachedHtml(completedThinkingHtmlCache, normalized)
+    if (cached !== undefined) return cached
+  }
   const source = healStreamingMarkdown(normalized, isStreaming)
   if (!source.trim()) return ''
   const unsafeHtml = md.render(source)
-  return DOMPurify.sanitize(unsafeHtml, {
+  const clean = DOMPurify.sanitize(unsafeHtml, {
     ADD_ATTR: ['target', 'rel', 'data-copy-code'],
   })
+  if (!isStreaming) setCachedHtml(completedThinkingHtmlCache, normalized, clean)
+  return clean
 }
 
 export function renderMarkdownHtml(raw: string, isStreaming = false): string {
+  if (!raw) return ''
+  if (!isStreaming) {
+    const cached = getCachedHtml(completedMarkdownHtmlCache, raw)
+    if (cached !== undefined) return cached
+  }
   const source = healStreamingMarkdown(raw, isStreaming)
   if (!source.trim()) return ''
   const unsafeHtml = md.render(source)
-  return DOMPurify.sanitize(unsafeHtml, {
+  const clean = DOMPurify.sanitize(unsafeHtml, {
     ADD_ATTR: ['target', 'rel', 'data-copy-code'],
   })
+  if (!isStreaming) setCachedHtml(completedMarkdownHtmlCache, raw, clean)
+  return clean
 }
 
 export function renderPromptPreviewHtml(raw: string): { html: string; isStructured: boolean } {

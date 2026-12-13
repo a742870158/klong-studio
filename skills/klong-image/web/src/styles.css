@@ -1844,6 +1844,7 @@ a {
 
 /* Floating Bottom Composer Card */
 .ka-composer-dock {
+  position: relative;
   flex-shrink: 0;
   padding: 8px 24px 20px;
   background: linear-gradient(to top, var(--st-bg) 74%, transparent);
@@ -5495,5 +5496,338 @@ a {
   font-size: 11px;
   color: var(--st-text-3);
 }
+
+/* ==================== v1.4.0 Agent Turn Controls, Pin/Rename & Slash Menu ==================== */
+.ka-session-pin-indicator {
+  flex-shrink: 0;
+  color: #f59e0b;
+}
+
+.ka-session-rename-input {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 7px;
+  border: 1px solid var(--st-border-focus, var(--st-border-strong));
+  background: var(--st-inset);
+  color: var(--st-text);
+  font-size: 12.5px;
+  outline: none;
+}
+
+.ka-session-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.14s ease;
+}
+
+.ka-session-item:hover .ka-session-actions,
+.ka-session-item:focus-within .ka-session-actions,
+.ka-session-item.active .ka-session-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.ka-session-act-btn {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 6px;
+  border: 0;
+  background: transparent;
+  color: var(--st-text-3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.ka-session-act-btn:hover {
+  background: var(--st-inset);
+  color: var(--st-text);
+}
+
+.ka-session-act-btn.is-pinned {
+  color: #f59e0b;
+}
+
+.ka-session-act-btn.is-danger:hover {
+  color: var(--st-danger);
+  background: var(--st-danger-soft);
+}
+
+.ka-msg-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.ka-msg-toolbar.is-user-toolbar {
+  justify-content: flex-end;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.15s ease;
+}
+
+.ka-msg-row.is-user:hover .ka-msg-toolbar.is-user-toolbar,
+.ka-msg-row.is-user:focus-within .ka-msg-toolbar.is-user-toolbar {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.ka-msg-toolbar.is-assistant-toolbar {
+  justify-content: flex-start;
+  padding-top: 2px;
+}
+
+.ka-msg-act-btn {
+  height: 26px;
+  padding: 0 8.5px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--st-text-3);
+  font-size: 11.5px;
+  font-weight: 530;
+  display: inline-flex;
+  align-items: center;
+  gap: 4.5px;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.ka-msg-act-btn:hover:not(:disabled) {
+  background: var(--st-inset);
+  border-color: var(--st-border);
+  color: var(--st-text);
+}
+
+.ka-msg-act-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.ka-msg-act-btn.is-copied {
+  color: #22c55e;
+}
+
+.ka-msg-act-btn.is-highlight {
+  background: var(--st-inset);
+  border-color: var(--st-border-strong);
+  color: var(--st-text);
+}
+
+.ka-msg-act-btn.is-danger:hover:not(:disabled) {
+  color: var(--st-danger);
+  border-color: rgba(248, 113, 113, 0.28);
+  background: var(--st-danger-soft);
+}
+
+.ka-user-edit-card {
+  width: min(100%, 560px);
+  margin-left: auto;
+  padding: 12px 13px;
+  border-radius: 16px;
+  border: 1px solid var(--st-border-strong);
+  background: var(--st-card);
+  box-shadow: var(--st-shadow-card);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.ka-user-edit-textarea {
+  width: 100%;
+  min-height: 68px;
+  max-height: 220px;
+  resize: vertical;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--st-border);
+  background: var(--st-inset);
+  color: var(--st-text);
+  font-family: inherit;
+  font-size: 13.5px;
+  line-height: 1.55;
+  outline: none;
+}
+
+.ka-user-edit-textarea:focus {
+  border-color: var(--st-border-focus, var(--st-border-strong));
+}
+
+.ka-user-edit-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ka-retry-model-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.ka-retry-model-popover {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  z-index: 32;
+  width: 248px;
+  max-height: 270px;
+  border-radius: 13px;
+  border: 1px solid var(--st-border-strong);
+  background: var(--st-popover, var(--st-card));
+  box-shadow: var(--st-shadow-float);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ka-retry-model-head {
+  padding: 4px 8px;
+  font-size: 11px;
+  font-weight: 620;
+  color: var(--st-text-3);
+}
+
+.ka-retry-model-list {
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ka-retry-model-item {
+  width: 100%;
+  padding: 6.5px 9px;
+  border-radius: 8px;
+  border: 0;
+  background: transparent;
+  color: var(--st-text-2);
+  font-size: 12px;
+  text-align: left;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.ka-retry-model-item:hover,
+.ka-retry-model-item.active {
+  background: var(--st-inset);
+  color: var(--st-text);
+}
+
+.ka-retry-model-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 560;
+}
+
+.ka-retry-model-group {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  color: var(--st-text-3);
+}
+
+.ka-slash-popover {
+  position: absolute;
+  bottom: calc(100% + 2px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(calc(100% - 48px), var(--ka-chat-max, 780px));
+  max-height: 310px;
+  overflow-y: auto;
+  z-index: 35;
+  padding: 7px;
+  border-radius: 16px;
+  border: 1px solid var(--st-border-strong);
+  background: var(--st-popover, var(--st-card));
+  box-shadow: var(--st-shadow-float);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ka-slash-head {
+  padding: 4px 10px 6px;
+  font-size: 11px;
+  color: var(--st-text-3);
+  border-bottom: 1px solid var(--st-border);
+  margin-bottom: 3px;
+}
+
+.ka-slash-item {
+  width: 100%;
+  padding: 7.5px 10px;
+  border-radius: 10px;
+  border: 0;
+  background: transparent;
+  color: var(--st-text);
+  text-align: left;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.ka-slash-item:hover,
+.ka-slash-item.active {
+  background: var(--st-inset);
+}
+
+.ka-slash-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid var(--st-border);
+  background: var(--st-card);
+  color: var(--st-text-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.ka-slash-meta {
+  display: flex;
+  align-items: baseline;
+  gap: 9px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.ka-slash-meta strong {
+  font-size: 12.5px;
+  font-weight: 640;
+}
+
+.ka-slash-meta small {
+  font-size: 11.5px;
+  color: var(--st-text-3);
+}
+
+@media (hover: none) {
+  .ka-msg-toolbar.is-user-toolbar,
+  .ka-session-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
 
 
