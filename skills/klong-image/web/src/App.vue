@@ -486,13 +486,21 @@
                               <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
                                 <span v-if="agentJobsById[jref.id].connection_name" class="ka-pill">{{ agentJobsById[jref.id].connection_name }}</span>
                                 <span class="ka-pill">{{ agentJobsById[jref.id].model }}</span>
+                                <span
+                                  v-if="(agentJobsById[jref.id].reference_count || agentJobsById[jref.id].references?.length || jref.reference_count || jref.reference_asset_ids?.length)"
+                                  class="ka-pill ok"
+                                >
+                                  {{ agentJobsById[jref.id].reference_count || agentJobsById[jref.id].references?.length || jref.reference_count || jref.reference_asset_ids?.length }}图参考
+                                </span>
                                 <span v-if="jref.output_format || (agentJobsById[jref.id].output_format && agentJobsById[jref.id].output_format !== 'auto')" class="ka-pill">
                                   {{ String(jref.output_format || agentJobsById[jref.id].output_format).toUpperCase() }}
                                 </span>
                                 <span class="ka-pill">
                                   {{ agentJobsById[jref.id].media_type === 'video'
                                     ? `${agentJobsById[jref.id].resolution || '720p'} / ${agentJobsById[jref.id].aspect_ratio || '16:9'}`
-                                    : (agentJobsById[jref.id].image_size || agentJobsById[jref.id].size || '自适应') }}
+                                    : ((agentJobsById[jref.id].aspect_ratio && agentJobsById[jref.id].aspect_ratio !== 'auto')
+                                        ? `${agentJobsById[jref.id].aspect_ratio} / ${agentJobsById[jref.id].image_size || agentJobsById[jref.id].size || '高清'}`
+                                        : (agentJobsById[jref.id].image_size || agentJobsById[jref.id].size || '自适应')) }}
                                 </span>
                                 <span
                                   class="ka-pill"
@@ -976,6 +984,7 @@
             :approving="approvingToolCall"
             :rerunning="rerunningInspectorJob"
             :download-url-fn="downloadHref"
+            :resolve-asset-fn="assetById"
             @close="agentInspectorOpen = false"
             @select="agentInspectorIndex = $event"
             @copy="copyPrompt($event)"
@@ -3384,6 +3393,7 @@ import {
   IMAGE_SIZE_PRESETS,
   constrainImageSizeValue,
   geminiImageSizePixels,
+  imageSizeFor,
   imageSizeLabel,
   imageSizePreset,
   type ImageRatio,
@@ -5528,8 +5538,21 @@ const inspectorEntries = computed<InspectorEntry[]>(() => {
           thinkingSeconds: Number(m.thinking_seconds || 0),
           toolName: jref.media_type === 'video' ? 'generate_video' : 'generate_image',
           toolStatus: 'done',
-          toolArgs: { prompt: jref.prompt, model: jref.model },
-          toolOutput: { ok: true, job_id: jref.id, model: jref.model },
+          toolArgs: {
+            prompt: jref.prompt,
+            model: jref.model,
+            ...(jref.aspect_ratio ? { aspect_ratio: jref.aspect_ratio } : {}),
+            ...(jref.resolution ? { resolution: jref.resolution } : {}),
+            ...(jref.count ? { count: jref.count } : {}),
+            ...(Array.isArray(jref.reference_asset_ids) ? { reference_asset_ids: jref.reference_asset_ids } : {}),
+          },
+          toolOutput: {
+            ok: true,
+            job_id: jref.id,
+            model: jref.model,
+            ...(Array.isArray(jref.reference_asset_ids) ? { reference_asset_ids: jref.reference_asset_ids } : {}),
+            ...(jref.reference_count ? { reference_count: jref.reference_count } : {}),
+          },
           jobRef: jref,
         })
       })
@@ -5574,14 +5597,102 @@ function focusInspectorTool(msgId: string, toolIdx: number) {
   agentInspectorOpen.value = true
 }
 
+function resolveEntryReferenceAssets(
+  liveJob: Record<string, any> | null | undefined,
+  jref: Record<string, any> | null | undefined,
+  toolArgs: Record<string, any> | null | undefined,
+  toolOutput: Record<string, any> | null | undefined,
+): Array<{ id?: string; name: string; url: string; remote_url?: string }> {
+  if (Array.isArray(liveJob?.references) && liveJob!.references.length) {
+    return liveJob!.references
+      .map((r: any, idx: number) => ({
+        id: String(r?.id || ''),
+        name: String(r?.name || `参考图 ${idx + 1}`),
+        url: String(r?.url || r?.remote_url || ''),
+        remote_url: String(r?.remote_url || ''),
+      }))
+      .filter((r: any) => Boolean(r.url))
+  }
+  const rawIds = (
+    (Array.isArray(toolOutput?.reference_asset_ids) && toolOutput!.reference_asset_ids.length ? toolOutput!.reference_asset_ids : null)
+    || (Array.isArray(jref?.reference_asset_ids) && jref!.reference_asset_ids.length ? jref!.reference_asset_ids : null)
+    || (Array.isArray(toolArgs?.reference_asset_ids) ? toolArgs!.reference_asset_ids : [])
+  ) as any[]
+  const items: Array<{ id?: string; name: string; url: string; remote_url?: string }> = []
+  for (const rawId of rawIds) {
+    const aid = String(rawId || '').trim()
+    if (!aid) continue
+    const asset = assetById(aid)
+    const url = String(asset?.url || asset?.remote_url || '')
+    if (url) {
+      items.push({
+        id: aid,
+        name: String(asset?.name || aid),
+        url,
+        remote_url: String(asset?.remote_url || ''),
+      })
+    }
+  }
+  if (Array.isArray(toolArgs?.reference_images)) {
+    for (const rawUrl of toolArgs!.reference_images) {
+      const u = String(rawUrl || '').trim()
+      if (u) items.push({ name: '参考链接图片', url: u, remote_url: u })
+    }
+  }
+  return items
+}
+
+async function hydrateWorkbenchReferencesFromAgent(
+  mediaType: 'image' | 'video',
+  refs: Array<{ id?: string; name: string; url: string; remote_url?: string }>,
+) {
+  if (!refs.length) return
+  if (mediaType === 'video') {
+    clearVideoImageQueue()
+    videoImageQueue.value = refs.slice(0, 9).map((r, idx) => (
+      r.id
+        ? {
+            id: `vgal-${r.id}-${Date.now()}-${idx}`,
+            sourceKind: 'asset' as const,
+            name: String(r.name || `参考图 ${idx + 1}`),
+            previewUrl: r.url,
+            assetId: r.id,
+            remoteUrl: String(r.remote_url || ''),
+          }
+        : {
+            id: `vurl-${Date.now()}-${idx}`,
+            sourceKind: 'url' as const,
+            name: String(r.name || `参考图 ${idx + 1}`),
+            previewUrl: r.url,
+            remoteUrl: String(r.remote_url || r.url),
+          }
+    ))
+    enforceVideoResolutionCaps()
+    return
+  }
+  clearInputImages()
+  for (let i = 0; i < refs.length; i += 1) {
+    await sendAssetToImage(refs[i], { append: i > 0, syncPrompt: false, keepPicker: false })
+  }
+}
+
 function openInspectorInWorkbench(entry: InspectorEntry) {
   const promptText = String(entry.jobRef?.prompt || entry.toolArgs?.prompt || '').trim()
+  const jid = String(entry.jobRef?.id || entry.toolOutput?.job_id || '')
+  const liveJob = jid ? agentJobsById[jid] : null
+  const refs = resolveEntryReferenceAssets(liveJob, entry.jobRef, entry.toolArgs, entry.toolOutput)
   mobileStudioPane.value = 'controls'
   if (entry.toolName === 'generate_video') {
     videoForm.prompt = promptText
+    void hydrateWorkbenchReferencesFromAgent('video', refs)
     void switchView('video')
   } else {
     form.prompt = promptText
+    const rawRatio = String(liveJob?.aspect_ratio || entry.jobRef?.aspect_ratio || entry.toolArgs?.aspect_ratio || '')
+    if (IMAGE_RATIOS.includes(rawRatio as ImageRatio)) {
+      form.aspectRatio = rawRatio as ImageRatio
+    }
+    void hydrateWorkbenchReferencesFromAgent('image', refs)
     void switchView('create')
   }
 }
@@ -5710,6 +5821,18 @@ async function rerunInspectorEntry(entry: InspectorEntry) {
         || videoForm.connection_id
         || '',
       )
+      const vidRefAssetIds = (
+        (Array.isArray(prevJob?.reference_ids) && prevJob.reference_ids.length ? prevJob.reference_ids : null)
+        || (Array.isArray(prevJob?.references) && prevJob.references.length
+          ? prevJob.references.map((r: any) => String(r?.id || '')).filter(Boolean)
+          : null)
+        || (Array.isArray(entry.jobRef?.reference_asset_ids) && entry.jobRef.reference_asset_ids.length ? entry.jobRef.reference_asset_ids : null)
+        || (Array.isArray(entry.toolOutput?.reference_asset_ids) && entry.toolOutput.reference_asset_ids.length ? entry.toolOutput.reference_asset_ids : null)
+        || (Array.isArray(entry.toolArgs?.reference_asset_ids) ? entry.toolArgs.reference_asset_ids : [])
+      ) as string[]
+      const vidRefImageUrls = Array.isArray(entry.toolArgs?.reference_images) ? entry.toolArgs.reference_images : []
+      const vidRefVideoAssetIds = Array.isArray(entry.toolArgs?.reference_video_asset_ids) ? entry.toolArgs.reference_video_asset_ids : []
+      const vidRefVideoUrls = Array.isArray(entry.toolArgs?.reference_videos) ? entry.toolArgs.reference_videos : []
       created = await api('/api/jobs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -5723,6 +5846,10 @@ async function rerunInspectorEntry(entry: InspectorEntry) {
           resolution: res,
           seconds: sec,
           filename: 'agent-video',
+          ...(!resumeTaskId && vidRefAssetIds.length ? { reference_asset_ids: vidRefAssetIds } : {}),
+          ...(!resumeTaskId && vidRefImageUrls.length ? { reference_images: vidRefImageUrls } : {}),
+          ...(!resumeTaskId && vidRefVideoAssetIds.length ? { reference_video_asset_ids: vidRefVideoAssetIds } : {}),
+          ...(!resumeTaskId && vidRefVideoUrls.length ? { reference_videos: vidRefVideoUrls } : {}),
           ...(resumeTaskId ? { resume_task_id: resumeTaskId } : {}),
           ...(activeAgentSession.value?.id && existingJobId
             ? { session_id: activeAgentSession.value.id, replace_job_id: existingJobId }
@@ -5745,15 +5872,57 @@ async function rerunInspectorEntry(entry: InspectorEntry) {
         || form.connection_id
         || '',
       )
+      const refAssetIds = (
+        (Array.isArray(prevJob?.reference_ids) && prevJob.reference_ids.length ? prevJob.reference_ids : null)
+        || (Array.isArray(prevJob?.references) && prevJob.references.length
+          ? prevJob.references.map((r: any) => String(r?.id || '')).filter(Boolean)
+          : null)
+        || (Array.isArray(entry.jobRef?.reference_asset_ids) && entry.jobRef.reference_asset_ids.length ? entry.jobRef.reference_asset_ids : null)
+        || (Array.isArray(entry.toolOutput?.reference_asset_ids) && entry.toolOutput.reference_asset_ids.length ? entry.toolOutput.reference_asset_ids : null)
+        || (Array.isArray(entry.toolArgs?.reference_asset_ids) ? entry.toolArgs.reference_asset_ids : [])
+      ) as string[]
+      const refImageUrls = Array.isArray(entry.toolArgs?.reference_images) ? entry.toolArgs.reference_images : []
+      const rawRatio = String(
+        prevJob?.aspect_ratio
+        || entry.jobRef?.aspect_ratio
+        || entry.toolOutput?.aspect_ratio
+        || entry.toolArgs?.aspect_ratio
+        || '1:1',
+      )
+      const targetRatio: ImageRatio = IMAGE_RATIOS.includes(rawRatio as ImageRatio) && rawRatio !== 'auto'
+        ? (rawRatio as ImageRatio)
+        : '1:1'
+      const rawTier = String(
+        prevJob?.image_size
+        || entry.jobRef?.resolution
+        || entry.toolOutput?.resolution
+        || entry.toolArgs?.resolution
+        || '1K',
+      ).toUpperCase()
+      const targetTier: ImageResolution = (['1K', '2K', '4K'].includes(rawTier) ? rawTier : '1K') as ImageResolution
+      const computedSize = String(prevJob?.size || imageSizeFor(targetRatio, targetTier).value || '1024x1024')
+      const outFmt = String(
+        prevJob?.output_format
+        || entry.jobRef?.output_format
+        || entry.toolOutput?.output_format
+        || entry.toolArgs?.output_format
+        || '',
+      ).toLowerCase()
       created = await api('/api/jobs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           media_type: 'image',
+          project_id: activeProjectId.value,
           model: targetModel,
           ...(targetConnId ? { connection_id: targetConnId } : {}),
           prompt: promptText,
-          size: String(prevJob?.size || '1024x1024'),
+          aspect_ratio: targetRatio,
+          image_size: targetTier,
+          size: computedSize,
+          ...(outFmt && outFmt !== 'auto' ? { output_format: outFmt } : {}),
+          ...(refAssetIds.length ? { reference_asset_ids: refAssetIds } : {}),
+          ...(refImageUrls.length ? { reference_images: refImageUrls } : {}),
           count: Math.max(1, Number(prevJob?.count || entry.toolArgs?.count || 1)),
           concurrency: 1,
           filename: 'agent-image',
@@ -5877,13 +6046,24 @@ function formatToolCallSummary(tc: Record<string, any>) {
         : name === 'command_execution' || name === 'Bash' || name === 'run_command'
           ? '终端命令'
           : (name || '工作台工具')
-  if (st === 'awaiting_approval') return `待确认${label}模型与参数`
+  const refCnt = (name === 'generate_image' || name === 'generate_video')
+    ? Number(
+        tc?.output?.reference_count
+        || (
+          (Array.isArray(args?.reference_asset_ids) ? args.reference_asset_ids.length : 0)
+          + (Array.isArray(args?.reference_images) ? args.reference_images.length : 0)
+          + (Array.isArray(args?.reference_video_asset_ids) ? args.reference_video_asset_ids.length : 0)
+          + (Array.isArray(args?.reference_videos) ? args.reference_videos.length : 0)
+        ),
+      )
+    : 0
+  if (st === 'awaiting_approval') return refCnt > 0 ? `待确认${label}模型与参数 (${refCnt}图参考)` : `待确认${label}模型与参数`
   if (st === 'rejected') return `已取消${label}调用`
-  if (st === 'running') return `正在调用${label}…`
+  if (st === 'running') return refCnt > 0 ? `正在调用${label} (${refCnt}图参考)…` : `正在调用${label}…`
   if (st === 'error') return `${label}异常：${tc?.output?.error || '调用未成功'}`
   const fmt = String(args?.output_format || tc?.output?.output_format || '').toUpperCase()
   const targetModel = tc?.output?.model || args?.model || ''
-  const suffix = [targetModel, fmt && fmt !== 'AUTO' ? fmt : ''].filter(Boolean).join(' / ')
+  const suffix = [targetModel, refCnt > 0 ? `${refCnt}图参考` : '', fmt && fmt !== 'AUTO' ? fmt : ''].filter(Boolean).join(' / ')
   return suffix ? `已调用${label} (${suffix})` : `已调用${label}`
 }
 
@@ -5907,11 +6087,15 @@ function assetById(id: string) {
 }
 
 function retryFailedAgentJob(jref: Record<string, any>) {
+  const liveJob = jref?.id ? agentJobsById[jref.id] : null
+  const refs = resolveEntryReferenceAssets(liveJob, jref, null, null)
   if (jref.media_type === 'video') {
     videoForm.prompt = String(jref.prompt || '')
+    void hydrateWorkbenchReferencesFromAgent('video', refs)
     void switchView('video')
   } else {
     form.prompt = String(jref.prompt || '')
+    void hydrateWorkbenchReferencesFromAgent('image', refs)
     void switchView('create')
   }
 }

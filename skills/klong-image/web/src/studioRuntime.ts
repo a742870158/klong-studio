@@ -584,6 +584,46 @@ async function imageDimensions(blob: Blob): Promise<{ width?: number; height?: n
   }
 }
 
+const STANDARD_IMAGE_RATIO_PAIRS: Array<[Exclude<ImageRatio, 'auto'>, number]> = [
+  ['1:1', 1],
+  ['16:9', 16 / 9],
+  ['9:16', 9 / 16],
+  ['4:3', 4 / 3],
+  ['3:4', 3 / 4],
+  ['3:2', 3 / 2],
+  ['2:3', 2 / 3],
+  ['21:9', 21 / 9],
+  ['5:4', 5 / 4],
+  ['4:5', 4 / 5],
+  ['3:1', 3],
+  ['1:3', 1 / 3],
+]
+
+function nearestSupportedImageRatio(width?: number, height?: number): Exclude<ImageRatio, 'auto'> | '' {
+  if (!width || !height || width <= 0 || height <= 0) return ''
+  const target = width / height
+  let best: Exclude<ImageRatio, 'auto'> = '1:1'
+  let bestDist = Infinity
+  for (const [label, val] of STANDARD_IMAGE_RATIO_PAIRS) {
+    const dist = Math.abs(Math.log(target / val))
+    if (dist < bestDist) {
+      bestDist = dist
+      best = label
+    }
+  }
+  return best
+}
+
+const FOLLOWUP_IMAGE_EDIT_RE = /(改|换|去掉|去除|擦除|抹掉|删掉|删除|移除|加上|添加|补上|保留|保持|维持|不变|原图|底图|这张|那张|上一张|刚才|上面|图里|图中|画面里|文字|标题|字体|文案|错别字|水印|字幕|背景|配色|颜色|色调|衣服|表情|动作|姿势|微调|修改|精修|重绘|局部|同款|在此基础上|继续改|再改|\bedit\b|\bchange\b|\breplace\b|\bremove\b|\bkeep\b|\bmodify\b)/i
+const FRESH_UNRELATED_IMAGE_RE = /(全新画|重新另外画|不参考|不要参考|换个新主题|完全重画一张无关)/
+const EXPLICIT_SQUARE_USER_RE = /(1\s*[:：比]\s*1|正方形|方图|方形头像)/
+
+function hasFollowUpImageEditIntent(text: string): boolean {
+  const cleaned = String(text || '').trim()
+  if (!cleaned || FRESH_UNRELATED_IMAGE_RE.test(cleaned)) return false
+  return FOLLOWUP_IMAGE_EDIT_RE.test(cleaned)
+}
+
 class LocalRuntime implements StudioRuntime {
   readonly mode = 'local' as const
 
@@ -1894,6 +1934,7 @@ class BrowserRuntime implements StudioRuntime {
     if (!dataUrl.startsWith('data:image/')) throw new Error('仅支持上传 PNG、JPEG 或 WebP 图片')
     const resp = await fetch(dataUrl)
     const blob = await ensureTypedImageBlob(await resp.blob())
+    const dimensions = await imageDimensions(blob)
     const id = randomId()
     const ext = blob.type === 'image/webp' ? '.webp' : blob.type === 'image/jpeg' ? '.jpg' : '.png'
     const rawName = String(payload.name || 'reference').replace(/\.[^.]+$/, '').slice(0, 40) || 'reference'
@@ -1914,6 +1955,7 @@ class BrowserRuntime implements StudioRuntime {
       protocol: '',
       mode: 'upload',
       job_id: '',
+      ...dimensions,
     }
     await this.db.put('images', record)
     let url = this.objectUrls.get(id)
@@ -1921,7 +1963,17 @@ class BrowserRuntime implements StudioRuntime {
       url = URL.createObjectURL(blob)
       this.objectUrls.set(id, url)
     }
-    return { id, media_type: 'image', project_id: projectId, starred: false, name, bytes: blob.size, created_at: createdAt, url }
+    return {
+      id,
+      media_type: 'image',
+      project_id: projectId,
+      starred: false,
+      name,
+      bytes: blob.size,
+      ...dimensions,
+      created_at: createdAt,
+      url,
+    }
   }
 
   private async galleryAction(payload: Record<string, any>) {
@@ -2154,20 +2206,37 @@ class BrowserRuntime implements StudioRuntime {
     const continueJobId = String(payload.continue_job_id || '').trim()
     const previousJob = continueJobId ? await this.db.get('jobs', continueJobId) as Record<string, any> | undefined : undefined
     const inputImages = normalizeInputImages(payload)
-    let inputImageBlobs = await Promise.all(inputImages.map(inputImageBlob))
+    const extraRemoteRefs = Array.isArray(payload.reference_images)
+      ? payload.reference_images.map((u: unknown) => String(u || '').trim()).filter((u: string) => /^https?:\/\/|^data:image\//i.test(u))
+      : []
+    const allDirectRefs = [...inputImages, ...extraRemoteRefs].slice(0, MAX_INPUT_IMAGES)
+    let inputImageBlobs = await Promise.all(allDirectRefs.map(inputImageBlob))
     let referenceIds: string[] = []
-    if (inputImageBlobs.length) {
-      referenceIds = await this.persistReferenceBlobs(inputImageBlobs)
-    } else if (Array.isArray(payload.reference_asset_ids) && payload.reference_asset_ids.length) {
+    if (Array.isArray(payload.reference_asset_ids) && payload.reference_asset_ids.length) {
       const fromAssets: Blob[] = []
       for (const aid of payload.reference_asset_ids.slice(0, MAX_INPUT_IMAGES)) {
         const rec = await this.db.get('images', String(aid)) as StoredImage | undefined
-        if (rec?.blob && rec.blob.size) {
-          fromAssets.push(rec.blob)
+        if (!rec || rec.media_type === 'video') continue
+        if (rec.blob && rec.blob.size) {
+          fromAssets.push(await ensureTypedImageBlob(rec.blob))
           referenceIds.push(rec.id)
+        } else if (rec.remote_url) {
+          try {
+            const fetched = await inputImageBlob(rec.remote_url, fromAssets.length)
+            fromAssets.push(fetched)
+            referenceIds.push(rec.id)
+          } catch {}
         }
       }
-      inputImageBlobs = fromAssets
+      if (inputImageBlobs.length) {
+        const persistedExtra = await this.persistReferenceBlobs(inputImageBlobs)
+        inputImageBlobs = [...fromAssets, ...inputImageBlobs].slice(0, MAX_INPUT_IMAGES)
+        referenceIds = [...referenceIds, ...persistedExtra].slice(0, MAX_INPUT_IMAGES)
+      } else {
+        inputImageBlobs = fromAssets
+      }
+    } else if (inputImageBlobs.length) {
+      referenceIds = await this.persistReferenceBlobs(inputImageBlobs)
     } else if (previousJob && Array.isArray(previousJob.reference_ids) && previousJob.reference_ids.length) {
       const inheritedBlobs: Blob[] = []
       for (const rid of previousJob.reference_ids) {
@@ -3397,6 +3466,51 @@ class BrowserRuntime implements StudioRuntime {
     return session
   }
 
+  private async inferAssetRatio(assetId: string): Promise<Exclude<ImageRatio, 'auto'> | ''> {
+    const cleanId = String(assetId || '').trim()
+    if (!cleanId) return ''
+    const rec = await this.db.get('images', cleanId) as StoredImage | undefined
+    if (!rec || rec.media_type === 'video') return ''
+    if (rec.width && rec.height) return nearestSupportedImageRatio(rec.width, rec.height)
+    if (rec.blob && rec.blob.size) {
+      const dims = await imageDimensions(rec.blob)
+      if (dims.width && dims.height) {
+        rec.width = dims.width
+        rec.height = dims.height
+        void this.db.put('images', rec).catch(() => {})
+        return nearestSupportedImageRatio(dims.width, dims.height)
+      }
+    }
+    return ''
+  }
+
+  private async mostRecentSessionImageIds(messages: Array<Record<string, any>>, excludeMsgId = ''): Promise<string[]> {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const m = messages[i]
+      if (!m || String(m.id || '') === excludeMsgId || m.is_error) continue
+      if (m.role === 'assistant' && Array.isArray(m.jobs)) {
+        for (let j = m.jobs.length - 1; j >= 0; j -= 1) {
+          const jref = m.jobs[j]
+          if (!jref?.id || jref.media_type === 'video') continue
+          const jobRec = await this.db.get('jobs', String(jref.id)) as Record<string, any> | undefined
+          const imgs = Array.isArray(jobRec?.result?.images) ? jobRec.result.images : []
+          const firstId = String(imgs[0]?.id || '').trim()
+          if (firstId) return [firstId]
+        }
+      } else if (m.role === 'user' && Array.isArray(m.asset_ids) && m.asset_ids.length) {
+        const validIds: string[] = []
+        for (const rawId of m.asset_ids) {
+          const aid = String(rawId || '').trim()
+          if (!aid) continue
+          const rec = await this.db.get('images', aid) as StoredImage | undefined
+          if (!rec || rec.media_type !== 'video') validIds.push(aid)
+        }
+        if (validIds.length) return validIds.slice(0, 8)
+      }
+    }
+    return []
+  }
+
   private resolveBrowserImageJobArgs(rawArgs: Record<string, any>, preferredImg: string, preferredConn = '') {
     const ratioRaw = String(rawArgs.aspect_ratio || '1:1').trim()
     const validRatio = IMAGE_RATIOS.includes(ratioRaw as ImageRatio) && ratioRaw !== 'auto' ? (ratioRaw as ImageRatio) : '1:1'
@@ -3411,6 +3525,13 @@ class BrowserRuntime implements StudioRuntime {
     }
     const count = Math.max(1, Math.min(8, Math.round(Number(rawArgs.count) || 1)))
     const connId = String(rawArgs.connection_id || (targetModel === preferredImg ? preferredConn : '') || '').trim()
+    const useRefs = rawArgs.use_reference_images !== false && outFmt !== 'svg'
+    const refAssetIds = useRefs && Array.isArray(rawArgs.reference_asset_ids)
+      ? Array.from(new Set(rawArgs.reference_asset_ids.map((x: unknown) => String(x || '').trim()).filter(Boolean))).slice(0, 8)
+      : []
+    const refImageUrls = useRefs && Array.isArray(rawArgs.reference_images)
+      ? rawArgs.reference_images.map((x: unknown) => String(x || '').trim()).filter((u: string) => /^https?:\/\/|^data:image\//i.test(u)).slice(0, 8)
+      : []
     return {
       media_type: 'image',
       ...(connId ? { connection_id: connId } : {}),
@@ -3422,6 +3543,8 @@ class BrowserRuntime implements StudioRuntime {
       submitted_aspect_ratio: validRatio,
       submitted_image_size: validRes,
       output_format: outFmt,
+      ...(refAssetIds.length ? { reference_asset_ids: refAssetIds } : {}),
+      ...(refImageUrls.length ? { reference_images: refImageUrls } : {}),
       ...(outFmt === 'gif' ? {
         gif_only: true,
         ...(Number(rawArgs.frame_count) > 0 ? { frame_count: Math.max(2, Math.min(64, Math.round(Number(rawArgs.frame_count)))) } : {}),
@@ -3493,6 +3616,7 @@ class BrowserRuntime implements StudioRuntime {
               } else {
                 const jobSpec = this.resolveBrowserImageJobArgs(mergedArgs, String(mergedArgs.model || 'gpt-image-2.6'))
                 const job = await this.createJob(jobSpec)
+                const refCount = (jobSpec.reference_asset_ids?.length || 0) + (jobSpec.reference_images?.length || 0)
                 jobsArr.push({
                   id: job.id,
                   media_type: 'image',
@@ -3503,10 +3627,22 @@ class BrowserRuntime implements StudioRuntime {
                   resolution: jobSpec.image_size,
                   output_format: jobSpec.output_format !== 'auto' ? jobSpec.output_format : '',
                   count: jobSpec.count,
+                  ...(jobSpec.reference_asset_ids?.length ? { reference_asset_ids: jobSpec.reference_asset_ids } : {}),
+                  ...(refCount ? { reference_count: refCount } : {}),
                 })
                 m.jobs = jobsArr
                 tc.status = 'done'
-                tc.output = { ok: true, job_id: job.id, model: job.model, connection_name: job.connection_name, output_format: jobSpec.output_format !== 'auto' ? jobSpec.output_format : '', status: job.status }
+                tc.output = {
+                  ok: true,
+                  job_id: job.id,
+                  model: job.model,
+                  connection_name: job.connection_name,
+                  output_format: jobSpec.output_format !== 'auto' ? jobSpec.output_format : '',
+                  reference_asset_ids: jobSpec.reference_asset_ids || [],
+                  reference_count: refCount,
+                  mode: refCount ? 'image-to-image' : 'text-to-image',
+                  status: job.status,
+                }
               }
             } catch (e: any) {
               tc.status = 'error'
@@ -3963,20 +4099,48 @@ class BrowserRuntime implements StudioRuntime {
           type: 'function',
           function: {
             name: 'generate_image',
-            description: '在工作台中提交图片生成任务（异步立即返回任务卡片）。gpt-image-2.6 原生支持 output_format="svg" 矢量图与 output_format="gif" 动图；若用户同时需要 SVG 和 GIF，请分别调用两次 generate_image。',
+            description: '在工作台中提交图片生成或参考图高保真编辑任务（异步立即返回任务卡片）。支持传入 reference_asset_ids 进行原图改字、去文字、局部修改与角色保持。gpt-image-2.6 原生支持 output_format="svg" 矢量图与 output_format="gif" 动图。',
             parameters: {
               type: 'object',
               properties: {
-                prompt: { type: 'string', description: '详细的画面描述提示词' },
+                prompt: { type: 'string', description: '详细的画面描述提示词；改图/改字时请锚定 @图1 仅描述增量修改并要求其余区域与 @图1 保持 100% 一致' },
                 model: { type: 'string', description: '可选图像模型，如 gpt-image-2.6、gpt-image-2、seedream-5.5、grok-imagine-image-2.0、nano-banana-pro' },
-                aspect_ratio: { type: 'string', description: '画面比例，如 1:1、16:9、9:16、4:3、3:4、3:2、2:3、21:9' },
+                aspect_ratio: { type: 'string', description: '可选画面比例，如 1:1、16:9、9:16、4:3、3:4、3:2、2:3、21:9；改图时若不改画幅请传原图比例或留空' },
                 resolution: { type: 'string', enum: ['1K', '2K', '4K'], description: '清晰度档位，默认 1K' },
                 output_format: { type: 'string', enum: ['auto', 'png', 'jpeg', 'webp', 'gif', 'svg'], description: '输出格式；gif 与 svg 仅限 gpt-image-2.6 系列' },
                 frame_count: { type: 'integer', description: '可选：GIF 帧数（2-64，仅 output_format=gif 生效）' },
                 frame_duration_ms: { type: 'integer', description: '可选：GIF 单帧间隔毫秒（20-2000，仅 output_format=gif 生效）' },
                 count: { type: 'integer', description: '生成张数 (1-8)，默认 1' },
+                reference_asset_ids: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description: '必传（图生图/改图/改字/去文字/局部修改/保持角色一致）：需要发给生图模型的原图或参考图作品 ID 列表（按 @图1、@图2 顺序排列）。只要用户本轮附带了图片，或要求修改对话中已有图片/上一轮生成图，必须传入对应图片 ID！',
+                },
+                reference_images: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description: '可选：公网 HTTPS 参考图片 URL 列表',
+                },
+                use_reference_images: {
+                  type: 'boolean',
+                  description: '默认 true；仅当对话历史中有图片但用户明确要求【完全不参考原图、全新独立文生图】时才设为 false',
+                },
               },
               required: ['prompt'],
+            },
+          },
+        },
+        {
+          type: 'function',
+          function: {
+            name: 'list_studio_assets',
+            description: '查看工作台近期图片与视频作品列表（获取作品 ID、模型、比例与提示词）',
+            parameters: {
+              type: 'object',
+              properties: {
+                media_type: { type: 'string', enum: ['all', 'image', 'video'] },
+                limit: { type: 'integer' },
+              },
             },
           },
         },
@@ -4009,16 +4173,52 @@ class BrowserRuntime implements StudioRuntime {
         },
       ]
       const rawHistory = (session.messages || [])
-        .filter((m: any) => m.id !== assistantId && (String(m.content || '').trim() || (Array.isArray(m.asset_ids) && m.asset_ids.length)) && !m.is_error)
+        .filter((m: any) => m.id !== assistantId && (String(m.content || '').trim() || (Array.isArray(m.asset_ids) && m.asset_ids.length) || (Array.isArray(m.jobs) && m.jobs.length)) && !m.is_error)
         .slice(-14)
+      const latestUserEntry = [...rawHistory].reverse().find((m: any) => m.role === 'user')
+      const latestUserText = String(latestUserEntry?.content || '')
+      const rawTurnAttached = Array.isArray(extra.attachedAssets) && extra.attachedAssets.length
+        ? extra.attachedAssets
+        : (Array.isArray(latestUserEntry?.asset_ids) ? latestUserEntry.asset_ids : [])
+      const currentTurnImageIds: string[] = []
+      const currentTurnVideoIds: string[] = []
+      for (const rawAid of rawTurnAttached) {
+        const aid = String(rawAid || '').trim()
+        if (!aid) continue
+        const rec = await this.db.get('images', aid) as StoredImage | undefined
+        if (rec?.media_type === 'video') {
+          if (!currentTurnVideoIds.includes(aid)) currentTurnVideoIds.push(aid)
+        } else if (!currentTurnImageIds.includes(aid)) {
+          currentTurnImageIds.push(aid)
+        }
+      }
+      const priorMessagesBeforeTurn = rawHistory.length >= 1 && rawHistory[rawHistory.length - 1]?.role === 'user'
+        ? rawHistory.slice(0, -1)
+        : rawHistory
+      const fallbackSessionImageIds = await this.mostRecentSessionImageIds(priorMessagesBeforeTurn, assistantId)
+
       const historyMsgs: Array<Record<string, any>> = []
-      for (const m of rawHistory) {
+      for (let hIdx = 0; hIdx < rawHistory.length; hIdx += 1) {
+        const m = rawHistory[hIdx]
         if (m.role === 'user' && Array.isArray(m.asset_ids) && m.asset_ids.length) {
           const parts: Array<Record<string, any>> = []
-          if (String(m.content || '').trim()) parts.push({ type: 'text', text: String(m.content) })
+          const assetDescs: string[] = []
+          for (let aIdx = 0; aIdx < Math.min(8, m.asset_ids.length); aIdx += 1) {
+            const aid = String(m.asset_ids[aIdx] || '').trim()
+            if (!aid) continue
+            const ratioHint = await this.inferAssetRatio(aid)
+            assetDescs.push(`@图${aIdx + 1}=${aid}${ratioHint ? ` (原图比例 ${ratioHint})` : ''}`)
+          }
+          const annotatedUserText = [
+            String(m.content || '').trim(),
+            assetDescs.length
+              ? `[本轮用户附带参考图作品 ID: ${assetDescs.join(', ')}；如需基于原图改图/改字/保持一致，必须在 generate_image 的 reference_asset_ids 中传入对应 ID]`
+              : '',
+          ].filter(Boolean).join('\n\n')
+          if (annotatedUserText) parts.push({ type: 'text', text: annotatedUserText })
           for (const aid of m.asset_ids.slice(0, 4)) {
             const imgRec = await this.db.get('images', String(aid)) as StoredImage | undefined
-            if (imgRec?.blob) {
+            if (imgRec?.blob && imgRec.blob.size) {
               try {
                 const durl = await this.blobToDataUrl(imgRec.blob)
                 if (durl.startsWith('data:image/')) {
@@ -4027,7 +4227,27 @@ class BrowserRuntime implements StudioRuntime {
               } catch {}
             }
           }
-          historyMsgs.push({ role: 'user', content: parts.length > 1 ? parts : String(m.content || '') })
+          historyMsgs.push({ role: 'user', content: parts.length > 1 ? parts : annotatedUserText })
+        } else if (m.role === 'assistant' && Array.isArray(m.jobs) && m.jobs.length) {
+          const genDescs: string[] = []
+          for (const jref of m.jobs) {
+            if (!jref?.id || jref.media_type === 'video') continue
+            const jRec = await this.db.get('jobs', String(jref.id)) as Record<string, any> | undefined
+            const imgs = Array.isArray(jRec?.result?.images) ? jRec.result.images : []
+            for (const gImg of imgs.slice(0, 4)) {
+              const gid = String(gImg?.id || '').trim()
+              if (!gid) continue
+              const rHint = (await this.inferAssetRatio(gid)) || String(jref.aspect_ratio || '')
+              genDescs.push(`${gid}${rHint ? ` (比例 ${rHint})` : ''}`)
+            }
+          }
+          const annotatedAssistantText = [
+            String(m.content || '').trim(),
+            genDescs.length
+              ? `[本轮已生成图片作品 ID: ${genDescs.join(', ')}；若用户后续要求在此生成图基础上改字/改细节，请将该 ID 传入 generate_image 的 reference_asset_ids]`
+              : '',
+          ].filter(Boolean).join('\n\n')
+          historyMsgs.push({ role: 'assistant', content: annotatedAssistantText })
         } else {
           historyMsgs.push({ role: m.role === 'assistant' ? 'assistant' : 'user', content: String(m.content || '') })
         }
@@ -4043,10 +4263,12 @@ class BrowserRuntime implements StudioRuntime {
         {
           role: 'system',
           content: (
-            '你是「小恐龙 Agent」，小恐龙工作台内置的多模态创作助手，可自然解答问题、读取网页、检索提示词库，并在用户需要时调用 generate_image 出图、调用 generate_video 出视频。\n'
+            '你是「小恐龙 Agent」，小恐龙工作台内置的多模态创作助手，可自然解答问题、读取网页、检索提示词库、查看工作台作品，并在用户需要时调用 generate_image 生图/改图、调用 generate_video 出视频。\n'
             + '重要规则：\n'
-            + '1. 当用户需要生成多张图片（如 2 张、4 张）时，通过 generate_image 的 count 参数控制并发生成张数；此时 prompt 只描述单张独立画面的主体与构图，切勿在 prompt 内写“生成4张图/四宫格拼图”（除非用户明确要求单张多宫格拼图）。\n'
-            + '2. gpt-image-2.6 原生支持 output_format="svg"（矢量图）与 output_format="gif"（多帧循环动图）；若用户同时要求 SVG 和 GIF 两种格式，请分别发起两次独立的 generate_image 调用。普通问答请用清晰简洁的 Markdown 排版。'
+            + '1. 【参考图透传与高保真改图/改字（必须严格执行）】：对话中用户附带的图片与之前轮次生成的图片都带有作品 ID（如 `[本轮用户附带参考图作品 ID: @图1=xxx]` 或 `[本轮已生成图片作品 ID: yyy]`）。只要用户本轮上传了图片要求生图/改图，或在多轮追问中要求修改对话里的图片/上一轮刚生成的图（如改字、去文字、换背景、微调细节、保持角色或构图一致），调用 `generate_image` 时**必须将目标图片 ID 填入 `reference_asset_ids`**（按 `@图1`、`@图2` 顺序），把真实原图发给生图模型！仅当用户明确要求“完全不参考原图、全新画一个无关主题”时才设 `use_reference_images: false`。\n'
+            + '2. 当执行**改图、改字、去文字/去水印、局部修改**（`reference_asset_ids` 非空）时，**严禁把 `prompt` 写成脱离原图的泛泛文生图描述**！必须锚定 `@图1` 编写「高保持度增量修改指令」：① 明确仅将哪个具体位置的原文字/原元素修改为什么新内容（字体风格、字号透视与排版融入原画面）；② 明确要求“其余人物五官神态、姿态服饰、主体结构、排版构图、背景细节、光影色调与画风笔触必须与原图 @图1 保持 100% 一致，禁止重绘或改动任何未提及的区域”。除非用户明确要求改变画幅比例，否则保持原图比例（或留空 `aspect_ratio` 由工作台自动匹配）。\n'
+            + '3. 当用户需要生成多张独立图片（如 2 张、4 张）时，通过 `generate_image` 的 `count` 参数控制并发张数；此时 `prompt` 只描述单张独立画面的主体与构图，切勿在 `prompt` 内写“生成4张图/四宫格拼图”（除非用户明确要求单张多宫格拼图）。\n'
+            + '4. `gpt-image-2.6` 原生支持 `output_format="svg"`（矢量图，限纯文生图）与 `output_format="gif"`（多帧循环动图）；若用户同时要求 SVG 和 GIF 两种格式，请分别发起两次独立的 `generate_image` 调用。普通问答请用清晰简洁的 Markdown 排版。'
           ),
         },
         ...historyMsgs,
@@ -4195,17 +4417,69 @@ class BrowserRuntime implements StudioRuntime {
           const callId = String(call?.id || `call_${randomId().slice(0, 8)}`)
           let args = (() => { try { return JSON.parse(call?.function?.arguments || '{}') } catch { return {} } })()
           if (fnName === 'generate_image') {
-            args.aspect_ratio = String(args.aspect_ratio || '1:1')
+            const fmt = String(args.output_format || '').toLowerCase()
+            const allowRefs = args.use_reference_images !== false && fmt !== 'svg'
+            let resolvedRefs: string[] = []
+            if (allowRefs && Array.isArray(args.reference_asset_ids)) {
+              for (const rawId of args.reference_asset_ids) {
+                const aid = String(rawId || '').trim()
+                if (!aid || resolvedRefs.includes(aid)) continue
+                const rec = await this.db.get('images', aid) as StoredImage | undefined
+                if (!rec || rec.media_type !== 'video') resolvedRefs.push(aid)
+              }
+            }
+            if (allowRefs && !resolvedRefs.length) {
+              if (currentTurnImageIds.length) {
+                resolvedRefs = [...currentTurnImageIds]
+              } else if (
+                fallbackSessionImageIds.length
+                && !(Array.isArray(args.reference_images) && args.reference_images.length)
+                && hasFollowUpImageEditIntent(latestUserText)
+              ) {
+                resolvedRefs = [...fallbackSessionImageIds]
+              }
+            }
+            args.reference_asset_ids = resolvedRefs.slice(0, 8)
+
+            const rawProposedRatio = String(args.aspect_ratio || '').trim()
+            const normalizedProposedRatio = rawProposedRatio.toLowerCase() === 'auto' ? '' : rawProposedRatio
+            const inferredRefRatio = args.reference_asset_ids.length
+              ? await this.inferAssetRatio(String(args.reference_asset_ids[0]))
+              : ''
+            const isValidStandardRatio = IMAGE_RATIOS.includes(normalizedProposedRatio as ImageRatio) && normalizedProposedRatio !== 'auto'
+            if (
+              inferredRefRatio
+              && (
+                !isValidStandardRatio
+                || (normalizedProposedRatio === '1:1' && inferredRefRatio !== '1:1' && !EXPLICIT_SQUARE_USER_RE.test(latestUserText))
+              )
+            ) {
+              args.aspect_ratio = inferredRefRatio
+            } else {
+              args.aspect_ratio = isValidStandardRatio ? normalizedProposedRatio : '1:1'
+            }
+
             args.resolution = ['1K', '2K', '4K'].includes(String(args.resolution || '').toUpperCase()) ? String(args.resolution).toUpperCase() : '1K'
             args.count = Math.max(1, Math.min(8, Math.round(Number(args.count) || 1)))
-            const fmt = String(args.output_format || '').toLowerCase()
             if (['gif', 'svg'].includes(fmt)) {
               args.model = 'gpt-image-2.6'
             } else if (!args.model) {
               args.model = preferredImg
             }
           }
-          if (fnName === 'generate_video' && !args.model) args.model = preferredVid
+          if (fnName === 'generate_video') {
+            if (!args.model) args.model = preferredVid
+            if (!Array.isArray(args.reference_asset_ids) || !args.reference_asset_ids.length) {
+              if (currentTurnImageIds.length) {
+                args.reference_asset_ids = [...currentTurnImageIds]
+              }
+            }
+            if (!Array.isArray(args.reference_video_asset_ids) || !args.reference_video_asset_ids.length) {
+              if (currentTurnVideoIds.length) {
+                args.reference_video_asset_ids = [...currentTurnVideoIds]
+              }
+            }
+          }
           const traceEntry: Record<string, any> = { id: callId, name: fnName, arguments: args, status: autoApprove ? 'running' : 'awaiting_approval', output: null }
           traces.push(traceEntry)
 
@@ -4275,10 +4549,32 @@ class BrowserRuntime implements StudioRuntime {
             } catch (e: any) {
               out = { error: String(e?.message || e) }
             }
+          } else if (fnName === 'list_studio_assets') {
+            try {
+              const mtype = String(args.media_type || 'all').toLowerCase()
+              const lim = Math.max(1, Math.min(20, Number(args.limit) || 8))
+              const recs = await this.galleryRecords('', mtype === 'image' || mtype === 'video' ? mtype : 'all')
+              recs.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')))
+              out = {
+                ok: true,
+                count: Math.min(lim, recs.length),
+                assets: recs.slice(0, lim).map((r) => ({
+                  id: r.id,
+                  media_type: r.media_type || 'image',
+                  name: r.name || '',
+                  model: r.model || '',
+                  aspect_ratio: nearestSupportedImageRatio(r.width, r.height) || r.aspect_ratio || '',
+                  prompt: String(r.prompt || '').slice(0, 160),
+                })),
+              }
+            } catch (e: any) {
+              out = { error: String(e?.message || e) }
+            }
           } else if (fnName === 'generate_image' && args.prompt) {
             try {
               const jobSpec = this.resolveBrowserImageJobArgs(args, preferredImg, extra.preferredImageConn || '')
               const job = await this.createJob(jobSpec)
+              const refCount = (jobSpec.reference_asset_ids?.length || 0) + (jobSpec.reference_images?.length || 0)
               createdJobs.push({
                 id: job.id,
                 media_type: 'image',
@@ -4291,6 +4587,8 @@ class BrowserRuntime implements StudioRuntime {
                 output_format: jobSpec.output_format !== 'auto' ? jobSpec.output_format : '',
                 size: jobSpec.size,
                 count: jobSpec.count,
+                ...(jobSpec.reference_asset_ids?.length ? { reference_asset_ids: jobSpec.reference_asset_ids } : {}),
+                ...(refCount ? { reference_count: refCount } : {}),
               })
               out = {
                 ok: true,
@@ -4301,6 +4599,9 @@ class BrowserRuntime implements StudioRuntime {
                 resolution: jobSpec.image_size,
                 output_format: jobSpec.output_format !== 'auto' ? jobSpec.output_format : '',
                 count: jobSpec.count,
+                reference_asset_ids: jobSpec.reference_asset_ids || [],
+                reference_count: refCount,
+                mode: refCount ? 'image-to-image' : 'text-to-image',
                 status: job.status,
               }
             } catch (e: any) {
@@ -4320,6 +4621,16 @@ class BrowserRuntime implements StudioRuntime {
                 if (rec?.media_type === 'video') autoVidIds.push(aid)
                 else if (rec) autoImgIds.push(aid)
               }
+              const finalVidImgIds = args.use_reference_images === false
+                ? []
+                : (Array.isArray(args.reference_asset_ids) ? args.reference_asset_ids : autoImgIds)
+              const finalVidRefUrls = args.use_reference_images === false
+                ? []
+                : (Array.isArray(args.reference_images) ? args.reference_images : [])
+              const finalVidAssetIds = Array.isArray(args.reference_video_asset_ids)
+                ? args.reference_video_asset_ids
+                : autoVidIds
+              const vidRefCount = finalVidImgIds.length + finalVidRefUrls.length + finalVidAssetIds.length + (Array.isArray(args.reference_videos) ? args.reference_videos.length : 0)
               const job = await this.createJob({
                 media_type: 'video',
                 ...(args.connection_id ? { connection_id: args.connection_id } : (extra.preferredVideoConn ? { connection_id: extra.preferredVideoConn } : {})),
@@ -4329,9 +4640,9 @@ class BrowserRuntime implements StudioRuntime {
                 resolution: args.resolution || '720p',
                 aspect_ratio: args.aspect_ratio || '16:9',
                 ...(args.task_mode ? { task_mode: args.task_mode } : {}),
-                reference_asset_ids: Array.isArray(args.reference_asset_ids) && args.reference_asset_ids.length ? args.reference_asset_ids : autoImgIds,
-                ...(Array.isArray(args.reference_images) ? { reference_images: args.reference_images } : {}),
-                reference_video_asset_ids: Array.isArray(args.reference_video_asset_ids) && args.reference_video_asset_ids.length ? args.reference_video_asset_ids : autoVidIds,
+                reference_asset_ids: finalVidImgIds,
+                ...(finalVidRefUrls.length ? { reference_images: finalVidRefUrls } : {}),
+                reference_video_asset_ids: finalVidAssetIds,
                 ...(Array.isArray(args.reference_videos) ? { reference_videos: args.reference_videos } : {}),
                 ...(Array.isArray(args.reference_audios) ? { reference_audios: args.reference_audios } : {}),
                 ...(args.last_frame ? { last_frame: args.last_frame } : {}),
@@ -4348,8 +4659,18 @@ class BrowserRuntime implements StudioRuntime {
                 aspect_ratio: job.aspect_ratio,
                 resolution: job.resolution,
                 seconds: job.seconds,
+                ...(finalVidImgIds.length ? { reference_asset_ids: finalVidImgIds } : {}),
+                ...(vidRefCount ? { reference_count: vidRefCount } : {}),
               })
-              out = { ok: true, job_id: job.id, model: job.model, connection_name: job.connection_name, status: job.status }
+              out = {
+                ok: true,
+                job_id: job.id,
+                model: job.model,
+                connection_name: job.connection_name,
+                reference_asset_ids: finalVidImgIds,
+                reference_count: vidRefCount,
+                status: job.status,
+              }
             } catch (e: any) {
               out = { error: String(e?.message || e) }
             }

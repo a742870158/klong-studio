@@ -15,6 +15,7 @@ import os
 import re
 import secrets
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -129,6 +130,51 @@ REGISTRY_MANIFEST_FIELDS = {
     "sources",
 }
 REGISTRY_SOURCE_FIELDS = {"id", "name", "homepage", "upstreamUrl", "count", "path", "sha256"}
+
+
+def extract_image_dimensions(content: bytes) -> tuple[int | None, int | None]:
+    if content.startswith(b"\x89PNG\r\n\x1a\n") and len(content) >= 24:
+        w, h = struct.unpack(">II", content[16:24])
+        return (w, h) if (w > 0 and h > 0) else (None, None)
+    if content.startswith((b"GIF87a", b"GIF89a")) and len(content) >= 10:
+        w, h = struct.unpack("<HH", content[6:10])
+        return (w, h) if (w > 0 and h > 0) else (None, None)
+    if content.startswith(b"\xff\xd8"):
+        offset = 2
+        sof_markers = {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
+        while offset + 9 <= len(content):
+            if content[offset] != 0xFF:
+                offset += 1
+                continue
+            marker = content[offset + 1]
+            if marker in sof_markers:
+                h, w = struct.unpack(">HH", content[offset + 5:offset + 9])
+                return (w, h) if (w > 0 and h > 0) else (None, None)
+            if marker in {0xD8, 0xD9}:
+                offset += 2
+                continue
+            if offset + 4 > len(content):
+                break
+            seg_len = struct.unpack(">H", content[offset + 2:offset + 4])[0]
+            if seg_len < 2:
+                break
+            offset += 2 + seg_len
+    if len(content) >= 30 and content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+        chunk_type = content[12:16]
+        if chunk_type == b"VP8X":
+            w = int.from_bytes(content[24:27], "little") + 1
+            h = int.from_bytes(content[27:30], "little") + 1
+            return (w, h) if (w > 0 and h > 0) else (None, None)
+        if chunk_type == b"VP8 " and len(content) >= 30 and content[23:26] == b"\x9d\x01\x2a":
+            w = struct.unpack("<H", content[26:28])[0] & 0x3FFF
+            h = struct.unpack("<H", content[28:30])[0] & 0x3FFF
+            return (w, h) if (w > 0 and h > 0) else (None, None)
+        if chunk_type == b"VP8L" and len(content) >= 25 and content[20] == 0x2F:
+            b0, b1, b2, b3 = content[21:25]
+            w = 1 + (((b1 & 0x3F) << 8) | b0)
+            h = 1 + (((b3 & 0x0F) << 10) | (b2 << 2) | ((b1 & 0xC0) >> 6))
+            return (w, h) if (w > 0 and h > 0) else (None, None)
+    return None, None
 
 
 def now_iso() -> str:
@@ -2038,14 +2084,26 @@ class Gallery:
         target.write_bytes(content)
         stat = target.stat()
         media_id = self.image_id(target)
+        width, height = extract_image_dimensions(content)
+        relative = target.relative_to(self.output_dir).as_posix()
+        if width and height:
+            with self.lock:
+                meta = self._metadata()
+                entry = dict(meta.get(relative) or {})
+                entry["width"] = width
+                entry["height"] = height
+                entry["mode"] = entry.get("mode") or "upload"
+                meta[relative] = entry
+                self._write_metadata(meta)
         return {
             "id": media_id,
             "media_type": "image",
             "project_id": eff_proj,
             "starred": False,
             "name": target.name,
-            "relative_path": target.relative_to(self.output_dir).as_posix(),
+            "relative_path": relative,
             "bytes": stat.st_size,
+            **({"width": width, "height": height} if (width and height) else {}),
             "created_at": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
             "url": f"/api/gallery/image?id={media_id}",
         }
@@ -2056,14 +2114,24 @@ class Gallery:
                 target = self.resolve_image(asset_id)
                 relative = target.relative_to(self.output_dir).as_posix()
                 detail = self._metadata().get(relative, {})
+                mtype = "video" if target.suffix.lower() in VIDEO_EXTENSIONS else "image"
+                width = detail.get("width")
+                height = detail.get("height")
+                if mtype == "image" and (not width or not height) and target.is_file():
+                    try:
+                        width, height = extract_image_dimensions(target.read_bytes()[:65536])
+                    except OSError:
+                        width, height = None, None
                 return {
                     "id": asset_id,
-                    "media_type": "video" if target.suffix.lower() in VIDEO_EXTENSIONS else "image",
+                    "media_type": mtype,
                     "path": target,
                     "relative_path": relative,
                     "remote_url": clean(detail.get("remote_url")),
                     "prompt": clean_multiline(detail.get("prompt")),
                     "model": clean(detail.get("model")),
+                    "width": width,
+                    "height": height,
                 }
             except (OSError, ValueError):
                 return None
@@ -3356,6 +3424,8 @@ class AppServer(ThreadingHTTPServer):
             available_video_models=lambda: self.settings.snapshot().get("keyring", {}).get("video_models") or [],
             resolve_asset_vision=self._resolve_asset_vision,
             resolve_asset_path=self._resolve_asset_path,
+            get_asset=self.gallery.get_asset,
+            get_job=self.jobs.get,
             search_prompts=self._search_prompts_for_agent,
             cli_agent_paths=self.settings.cli_agent_paths,
         )

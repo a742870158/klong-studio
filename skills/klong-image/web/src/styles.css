@@ -5829,5 +5829,90 @@ a {
   }
 }
 
+/* ==================== v1.4.1 Agent Reference Image Binding Strip ==================== */
+.ka-inspector-ref-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ka-inspector-ref-chip {
+  position: relative;
+  width: 52px;
+  height: 52px;
+  flex-shrink: 0;
+}
+
+.ka-inspector-ref-thumb {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border-radius: 10px;
+  border: 1px solid var(--st-border-strong);
+  background: var(--st-inset);
+  color: var(--st-text-3);
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: transform 0.14s ease, border-color 0.14s ease;
+}
+
+.ka-inspector-ref-thumb:hover {
+  transform: translateY(-1px);
+  border-color: var(--st-text-2);
+}
+
+.ka-inspector-ref-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.ka-inspector-ref-idx {
+  position: absolute;
+  left: 3px;
+  bottom: 3px;
+  padding: 1px 4.5px;
+  border-radius: 5px;
+  background: rgba(15, 23, 42, 0.76);
+  color: #ffffff;
+  font-size: 9.5px;
+  font-weight: 640;
+  line-height: 1.3;
+  letter-spacing: 0.01em;
+  pointer-events: none;
+}
+
+.ka-inspector-ref-remove {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  width: 17px;
+  height: 17px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--st-border-strong);
+  background: var(--st-card);
+  color: var(--st-text-2);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.22);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.ka-inspector-ref-remove:hover {
+  background: #ef4444;
+  border-color: #ef4444;
+  color: #ffffff;
+}
+
+
 
 

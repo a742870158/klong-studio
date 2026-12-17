@@ -9,6 +9,7 @@ import html as htmllib
 import http.client
 import ipaddress
 import json
+import math
 import os
 import queue
 import re
@@ -42,14 +43,18 @@ GENERATE_IMAGE_SCRIPT = Path(__file__).resolve().parent / "generate.py"
 GENERATE_VIDEO_SCRIPT = Path(__file__).resolve().parent / "generate_video.py"
 
 STUDIO_AGENT_SYSTEM_PROMPT = """你是「小恐龙 Agent」，小恐龙工作台内置的多模态创作与联网研究助手。
-你既可以自然流畅地回答日常问题、联网查询实时资讯、读取网页正文、检索工作台精选提示词库，也可以随时调用工作台工具帮用户生成图片（`generate_image`）、生成视频（`generate_video`）或查看工作台现有作品（`list_studio_assets`）。
+你既可以自然流畅地回答日常问题、联网查询实时资讯、读取网页正文、检索工作台精选提示词库，也可以随时调用工作台工具帮用户生成/编辑图片（`generate_image`）、生成视频（`generate_video`）或查看工作台现有作品（`list_studio_assets`）。
 
 执行原则：
 1. 当问题涉及实时资讯、近期动态、特定城市美食/景点攻略、最新技术/产品参数或不确定的事实时，主动先调用 `web_search` 联网检索；若用户给出了网页链接或需深读某条搜索结果，调用 `fetch_webpage` 提取正文后再回答或创作。
 2. 当用户想画信息图、手绘地图、海报、产品摄影、3D 图标等风格化作品时，可先调用 `search_prompt_library` 检索内置高质量提示词模板作为参考，将模板结构与用户主题融合润色后再调用 `generate_image`。
-3. 当用户明确要求画图、设计海报/分镜或改图时，调用 `generate_image` 提交生图任务（若需生成多张独立图片，通过 `count` 控制并发张数，此时 `prompt` 只描述单张独立画面的主体与构图，切勿在 `prompt` 里写“生成4张图/四宫格拼图”，除非用户明确要求单张多宫格拼图）；当要求生成视频或把作品转视频时，调用 `generate_video` 提交视频任务。除非用户明确点名模型，否则 `model` 参数留空交由工作台匹配或由用户审批选择。
-4. `gpt-image-2.6` 系列原生支持导出 `output_format="svg"`（矢量图，限纯文生图）和 `output_format="gif"`（多帧循环动图，可传 `frame_count` 与 `frame_duration_ms`）。若用户同时要求生成 SVG 与 GIF 两种格式，请分别发起两次独立的 `generate_image` 工具调用（一次 `output_format="svg"`，一次 `output_format="gif"`），不要合并成单次调用，也不要怀疑接口是否支持。
-5. 普通问答或联网总结请使用清晰的 Markdown 排版（小标题、要点列表、链接来源或代码块），不要在用户没有生图/生视频需求时强行调用生图/视频工具。"""
+3. 【极其重要：参考图透传与高保真改图/改字规则】
+   - 对话中用户上传的图片以及之前轮次生成的图片均带有作品 ID（如 `[参考图作品 ID: xxx]` 或 `[已生成图片作品 ID: yyy]`）。
+   - 只要用户本轮附带了参考图要求生图/改图，或在多轮追问中要求修改对话里的某张图/上一轮刚生成的图（如改字、去文字、换背景、微调细节、保持角色或构图一致），调用 `generate_image` 时**必须将目标图片 ID 填入 `reference_asset_ids` 参数**（按 `@图1`、`@图2` 顺序排列），把真实底图直接发送给生图模型！仅当用户明确要求“完全不参考原图、全新画一个无关主题”时才将 `use_reference_images` 设为 `false`。
+   - 当执行**改图、改字、去水印/去文字、局部重绘或元素微调**（`reference_asset_ids` 非空）时，**严禁把 `prompt` 写成脱离原图的泛泛文生图故事描述**！必须锚定 `@图1` 编写「高保持度增量修改指令」，明确指出：① 仅将哪个具体位置的原内容/原文字修改为什么新内容（字体风格、字号透视与排版融入原画面）；② 明确要求“其余人物五官神态、姿态服饰、主体结构、排版构图、背景细节、光影色调与画风笔触必须与原图 @图1 保持 100% 一致，禁止重绘或改动任何未提及的区域”。同时除非用户明确要求改画幅比例，否则保持原图一致的 `aspect_ratio`（或留空由工作台自动匹配原图比例）。
+4. 当用户明确要求画多张独立图片时，通过 `count` 控制并发张数，此时 `prompt` 只描述单张独立画面的主体与构图，切勿在 `prompt` 里写“生成4张图/四宫格拼图”（除非用户明确要求单张多宫格拼图）；当要求生成视频或把作品转视频时，调用 `generate_video` 提交视频任务。除非用户明确点名模型，否则 `model` 参数留空交由工作台匹配或由用户审批选择。
+5. `gpt-image-2.6` 系列原生支持导出 `output_format="svg"`（矢量图，限纯文生图）和 `output_format="gif"`（多帧循环动图，可传 `frame_count` 与 `frame_duration_ms`）。若用户同时要求生成 SVG 与 GIF 两种格式，请分别发起两次独立的 `generate_image` 工具调用（一次 `output_format="svg"`，一次 `output_format="gif"`），不要合并成单次调用。
+6. 普通问答或联网总结请使用清晰的 Markdown 排版（小标题、要点列表、链接来源或代码块），不要在用户没有生图/生视频需求时强行调用生图/视频工具。"""
 
 OPENAI_TOOLS: list[dict[str, Any]] = [
     {
@@ -116,7 +121,16 @@ OPENAI_TOOLS: list[dict[str, Any]] = [
                     "reference_asset_ids": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "可选：引用工作台已有图片作品 ID 进行图生图改图",
+                        "description": "必传（图生图/改图/改字/去文字/局部精修/保持角色一致）：需要发给生图模型的原图或参考图作品 ID 列表（按 @图1、@图2 顺序排列）。只要用户本轮上传了图片或要求修改对话中已有图片/上一轮生成图，必须传入对应作品 ID！",
+                    },
+                    "reference_images": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "可选：公网 HTTPS 参考图片链接列表",
+                    },
+                    "use_reference_images": {
+                        "type": "boolean",
+                        "description": "默认 true；仅当对话历史中有图片但用户明确要求【完全不参考原图、全新独立文生图】时才设为 false",
                     },
                 },
                 "required": ["prompt"],
@@ -209,6 +223,50 @@ ANTHROPIC_TOOLS: list[dict[str, Any]] = [
 ]
 
 GREETING_WORDS = {"你好", "您好", "hi", "hello", "hey", "嗨", "在吗", "测试", "test", "哈喽", "早", "晚上好", "下午好"}
+
+
+SUPPORTED_IMAGE_RATIOS: tuple[tuple[str, float], ...] = (
+    ("1:1", 1.0),
+    ("16:9", 16.0 / 9.0),
+    ("9:16", 9.0 / 16.0),
+    ("4:3", 4.0 / 3.0),
+    ("3:4", 3.0 / 4.0),
+    ("3:2", 3.0 / 2.0),
+    ("2:3", 2.0 / 3.0),
+    ("21:9", 21.0 / 9.0),
+    ("5:4", 5.0 / 4.0),
+    ("4:5", 4.0 / 5.0),
+    ("3:1", 3.0),
+    ("1:3", 1.0 / 3.0),
+)
+
+FOLLOWUP_IMAGE_EDIT_RE = re.compile(
+    r"(改|换|去掉|去除|擦除|抹掉|删掉|删除|移除|加上|添加|补上|保留|保持|维持|不变|原图|底图|这张|那张|上一张|刚才|上面|图里|图中|画面里|文字|标题|字体|文案|错别字|水印|字幕|背景|配色|颜色|色调|衣服|表情|动作|姿势|微调|修改|精修|重绘|局部|同款|在此基础上|继续改|再改|\bedit\b|\bchange\b|\breplace\b|\bremove\b|\bkeep\b|\bmodify\b)",
+    re.IGNORECASE,
+)
+FRESH_UNRELATED_IMAGE_RE = re.compile(r"(全新画|重新另外画|不参考|不要参考|换个新主题|完全重画一张无关)")
+EXPLICIT_SQUARE_USER_RE = re.compile(r"(1\s*[:：比]\s*1|正方形|方图|方形头像)")
+
+
+def _nearest_supported_ratio(width: int | None, height: int | None) -> str:
+    if not width or not height or width <= 0 or height <= 0:
+        return ""
+    target = float(width) / float(height)
+    best_label = "1:1"
+    best_dist = 999.0
+    for label, ratio_val in SUPPORTED_IMAGE_RATIOS:
+        dist = abs(math.log(target / ratio_val))
+        if dist < best_dist:
+            best_dist = dist
+            best_label = label
+    return best_label
+
+
+def _has_followup_image_edit_intent(text: str) -> bool:
+    cleaned = str(text or "").strip()
+    if not cleaned or FRESH_UNRELATED_IMAGE_RE.search(cleaned):
+        return False
+    return bool(FOLLOWUP_IMAGE_EDIT_RE.search(cleaned))
 
 
 class AgentCancelledError(Exception):
@@ -1539,6 +1597,8 @@ class AgentManager:
         available_video_models: Callable[[], list[str]] | None = None,
         resolve_asset_vision: Callable[[str], tuple[str, str] | None] | None = None,
         resolve_asset_path: Callable[[str], Path | None] | None = None,
+        get_asset: Callable[[str], dict[str, Any] | None] | None = None,
+        get_job: Callable[[str], dict[str, Any] | None] | None = None,
         search_prompts: Callable[[str, str, int], list[dict[str, Any]]] | None = None,
         cli_agent_paths: Callable[[], dict[str, str]] | None = None,
     ) -> None:
@@ -1553,6 +1613,8 @@ class AgentManager:
         self.available_video_models = available_video_models or (lambda: [])
         self.resolve_asset_vision = resolve_asset_vision
         self.resolve_asset_path = resolve_asset_path
+        self.get_asset = get_asset
+        self.get_job = get_job
         self.search_prompts = search_prompts or (lambda _kw, _cat, _lim: [])
         self.cli_agent_paths = cli_agent_paths or (lambda: {})
         self.sessions: dict[str, dict[str, Any]] = {}
@@ -2132,6 +2194,57 @@ class AgentManager:
         ).start()
         return snapshot
 
+    def _lookup_asset_meta(self, asset_id: str) -> dict[str, Any] | None:
+        aid = _clean(asset_id)
+        if not aid or not self.get_asset:
+            return None
+        try:
+            return self.get_asset(aid)
+        except Exception:
+            return None
+
+    def _extract_job_generated_image_ids(self, job_id: str) -> list[str]:
+        jid = _clean(job_id)
+        if not jid or not self.get_job:
+            return []
+        try:
+            j = self.get_job(jid)
+        except Exception:
+            return []
+        if not isinstance(j, dict) or j.get("media_type") == "video":
+            return []
+        imgs = (j.get("result") or {}).get("images")
+        if not isinstance(imgs, list):
+            return []
+        out: list[str] = []
+        for item in imgs:
+            if isinstance(item, dict) and _clean(item.get("id")):
+                out.append(_clean(item["id"]))
+        return out
+
+    def _most_recent_session_image_ids(self, history_msgs: list[dict[str, Any]], exclude_msg_id: str = "") -> list[str]:
+        for m in reversed(history_msgs):
+            if _clean(m.get("id")) == exclude_msg_id or m.get("is_error"):
+                continue
+            if m.get("role") == "assistant":
+                for jref in reversed(m.get("jobs") or []):
+                    if isinstance(jref, dict) and jref.get("media_type") != "video":
+                        gen_ids = self._extract_job_generated_image_ids(str(jref.get("id") or ""))
+                        if gen_ids:
+                            return [gen_ids[0]]
+            elif m.get("role") == "user":
+                u_imgs: list[str] = []
+                for raw_id in (m.get("asset_ids") or []):
+                    aid = _clean(raw_id)
+                    if not aid:
+                        continue
+                    meta = self._lookup_asset_meta(aid)
+                    if not meta or meta.get("media_type") != "video":
+                        u_imgs.append(aid)
+                if u_imgs:
+                    return u_imgs[:8]
+        return []
+
     def _prepare_tool_proposal(
         self,
         name: str,
@@ -2141,15 +2254,45 @@ class AgentManager:
         preferred_img_conn: str = "",
         preferred_vid_conn: str = "",
         attached_assets: list[str] | None = None,
+        *,
+        fallback_session_image_ids: list[str] | None = None,
+        latest_user_text: str = "",
+        is_user_override: bool = False,
     ) -> dict[str, Any]:
         args = dict(raw_args or {})
-        if attached_assets and name == "generate_image" and not args.get("reference_asset_ids"):
-            args["reference_asset_ids"] = list(attached_assets)
+        use_refs = args.get("use_reference_images") is not False
+        if name == "generate_image":
+            out_fmt_check = _clean(args.get("output_format")).lower()
+            explicit_refs: list[str] = []
+            for raw_id in (args.get("reference_asset_ids") or []):
+                aid = _clean(raw_id)
+                if not aid or aid in explicit_refs:
+                    continue
+                meta = self._lookup_asset_meta(aid)
+                if not meta or meta.get("media_type") != "video":
+                    explicit_refs.append(aid)
+            if not use_refs or out_fmt_check == "svg":
+                args["reference_asset_ids"] = []
+            elif explicit_refs or is_user_override:
+                args["reference_asset_ids"] = explicit_refs[:8]
+            elif attached_assets:
+                att_imgs: list[str] = []
+                for raw_id in attached_assets:
+                    aid = _clean(raw_id)
+                    if not aid or aid in att_imgs:
+                        continue
+                    meta = self._lookup_asset_meta(aid)
+                    if not meta or meta.get("media_type") != "video":
+                        att_imgs.append(aid)
+                if att_imgs:
+                    args["reference_asset_ids"] = att_imgs[:8]
+            elif fallback_session_image_ids and not args.get("reference_images") and _has_followup_image_edit_intent(latest_user_text):
+                args["reference_asset_ids"] = list(fallback_session_image_ids[:8])
         elif attached_assets and name == "generate_video":
-            att_imgs: list[str] = []
+            att_imgs = []
             att_vids: list[str] = []
             for aid in attached_assets:
-                asset = self.gallery.get_asset(_clean(aid)) if getattr(self, "gallery", None) else None
+                asset = self._lookup_asset_meta(aid)
                 if asset and asset.get("media_type") == "video":
                     att_vids.append(_clean(aid))
                 else:
@@ -2166,7 +2309,26 @@ class AgentManager:
             args["model"] = req_m
             if not _clean(args.get("connection_id")) and preferred_img_conn and (not preferred_img or req_m == preferred_img):
                 args["connection_id"] = preferred_img_conn
-            args["aspect_ratio"] = _clean(args.get("aspect_ratio")) or "1:1"
+            raw_ratio = _clean(args.get("aspect_ratio"))
+            if raw_ratio.lower() == "auto":
+                raw_ratio = ""
+            ref_list = args.get("reference_asset_ids") or []
+            inferred_ref_ratio = ""
+            if ref_list:
+                first_meta = self._lookup_asset_meta(str(ref_list[0]))
+                if first_meta:
+                    inferred_ref_ratio = _nearest_supported_ratio(first_meta.get("width"), first_meta.get("height"))
+            valid_ratio_set = {r[0] for r in SUPPORTED_IMAGE_RATIOS}
+            if is_user_override and raw_ratio in valid_ratio_set:
+                args["aspect_ratio"] = raw_ratio
+            elif inferred_ref_ratio and (
+                not raw_ratio
+                or raw_ratio not in valid_ratio_set
+                or (raw_ratio == "1:1" and inferred_ref_ratio != "1:1" and not EXPLICIT_SQUARE_USER_RE.search(latest_user_text))
+            ):
+                args["aspect_ratio"] = inferred_ref_ratio
+            else:
+                args["aspect_ratio"] = raw_ratio if raw_ratio in valid_ratio_set else "1:1"
             res = _clean(args.get("resolution")).upper()
             args["resolution"] = res if res in {"1K", "2K", "4K"} else "1K"
             args["count"] = max(1, min(8, int(args.get("count") or 1)))
@@ -2280,6 +2442,8 @@ class AgentManager:
             approval_state.get("preferred_img_conn", ""),
             approval_state.get("preferred_vid_conn", ""),
             approval_state.get("attached_assets"),
+            fallback_session_image_ids=approval_state.get("fallback_session_image_ids"),
+            latest_user_text=str(approval_state.get("latest_user_text") or ""),
         )
         needs_approval = t_name in {"generate_image", "generate_video"} and not approval_state.get("auto_approve", False)
 
@@ -2331,11 +2495,15 @@ class AgentManager:
             approval_state["auto_approve"] = True
 
         overrides = resolved.get("arguments") if isinstance(resolved.get("arguments"), dict) else {}
+        merged_override_args = {**proposed, **{k: v for k, v in overrides.items() if v is not None and v != ""}}
+        if "reference_asset_ids" in overrides and isinstance(overrides["reference_asset_ids"], list):
+            merged_override_args["reference_asset_ids"] = overrides["reference_asset_ids"]
         final_args = self._prepare_tool_proposal(
             t_name,
-            {**proposed, **{k: v for k, v in overrides.items() if v is not None and v != ""}},
+            merged_override_args,
             str(overrides.get("model") or approval_state.get("preferred_img", "")),
             str(overrides.get("model") or approval_state.get("preferred_vid", "")),
+            is_user_override=True,
         )
         if overrides.get("model"):
             final_args["model"] = _clean(overrides["model"])
@@ -2464,8 +2632,14 @@ class AgentManager:
             if out_fmt not in {"auto", "png", "jpeg", "webp", "gif", "svg"}:
                 out_fmt = "auto"
             ref_ids = [_clean(x) for x in (args.get("reference_asset_ids") or []) if _clean(x)]
+            ref_urls = [
+                str(u).strip()
+                for u in (args.get("reference_images") or [])
+                if str(u or "").strip().lower().startswith(("https://", "http://", "data:image/"))
+            ]
             if out_fmt == "svg":
                 ref_ids = []
+                ref_urls = []
             job_payload: dict[str, Any] = {
                 "media_type": "image",
                 "model": img_model,
@@ -2478,6 +2652,7 @@ class AgentManager:
                 "count": count,
                 "concurrency": max(1, min(8, count)),
                 "reference_asset_ids": ref_ids,
+                **({"input_images": ref_urls} if ref_urls else {}),
                 "filename": "agent-image",
             }
             if out_fmt == "gif":
@@ -2485,11 +2660,12 @@ class AgentManager:
                 if int(args.get("frame_count") or 0) > 0:
                     job_payload["frame_count"] = max(2, min(64, int(args["frame_count"])))
                 if int(args.get("frame_duration_ms") or 0) > 0:
-                    job_payload["frame_duration_ms"] = max(20, min(2000, int(args["frame_duration_ms"])))
+                    job_payload["frame_duration_ms"] = max(2, min(2000, int(args["frame_duration_ms"])))
             try:
                 job = self.dispatch_job(job_payload)
             except Exception as exc:
                 return {"error": str(exc)}
+            total_refs = len(ref_ids) + len(ref_urls)
             created_jobs.append({
                 "id": job["id"],
                 "media_type": "image",
@@ -2502,6 +2678,8 @@ class AgentManager:
                 "output_format": out_fmt if out_fmt != "auto" else "",
                 "size": size or job.get("size") or "",
                 "count": count,
+                "reference_asset_ids": ref_ids,
+                "reference_count": total_refs,
             })
             return {
                 "ok": True,
@@ -2514,6 +2692,9 @@ class AgentManager:
                 "resolution": res or "1K",
                 "output_format": out_fmt if out_fmt != "auto" else "",
                 "count": count,
+                "reference_asset_ids": ref_ids,
+                "reference_count": total_refs,
+                "mode": "image-to-image" if total_refs else "text-to-image",
                 "status": job["status"],
                 "note": "生图任务已在后台启动，右侧执行台与对话卡片已同步实时渲染状态。",
             }
@@ -3052,9 +3233,32 @@ class AgentManager:
         created_jobs: list[dict[str, Any]] = []
         tool_traces: list[dict[str, Any]] = []
 
-        attachment_note = ""
-        if attached_assets:
-            attachment_note = f"\n\n[用户附带了工作台作品 ID: {', '.join(attached_assets)}，可直接作为 reference_asset_ids 传给生图或生视频工具]"
+        def _annotate_msg_text(msg_obj: dict[str, Any], is_last_user: bool) -> str:
+            text = str(msg_obj.get("content") or "")
+            role = msg_obj.get("role")
+            if role == "user":
+                msg_aids = [_clean(a) for a in (msg_obj.get("asset_ids") or []) if _clean(a)]
+                if not msg_aids and is_last_user and attached_assets:
+                    msg_aids = list(attached_assets)
+                if msg_aids:
+                    parts_desc: list[str] = []
+                    for idx_a, aid in enumerate(msg_aids[:8], start=1):
+                        meta = self._lookup_asset_meta(aid)
+                        ratio_hint = _nearest_supported_ratio(meta.get("width"), meta.get("height")) if meta else ""
+                        parts_desc.append(f"@图{idx_a}={aid}" + (f" (原图比例 {ratio_hint})" if ratio_hint else ""))
+                    text += f"\n\n[本轮用户附带参考图作品 ID: {', '.join(parts_desc)}；如需基于原图改图/改字/保持一致，必须在 generate_image 的 reference_asset_ids 中传入对应 ID]"
+            elif role == "assistant":
+                gen_descs: list[str] = []
+                for jref in (msg_obj.get("jobs") or []):
+                    if isinstance(jref, dict) and jref.get("media_type") != "video":
+                        g_ids = self._extract_job_generated_image_ids(str(jref.get("id") or ""))
+                        for gid in g_ids[:4]:
+                            meta = self._lookup_asset_meta(gid)
+                            ratio_hint = _nearest_supported_ratio(meta.get("width"), meta.get("height")) if meta else str(jref.get("aspect_ratio") or "")
+                            gen_descs.append(f"{gid}" + (f" (比例 {ratio_hint})" if ratio_hint else ""))
+                if gen_descs:
+                    text += f"\n\n[本轮已生成图片作品 ID: {', '.join(gen_descs)}；若用户后续要求在此生成图基础上改字/改细节，请将该 ID 传入 generate_image 的 reference_asset_ids]"
+            return text
 
         is_continue = bool(approval_state.get("is_continue"))
         cont_prior_body = str(approval_state.get("continue_prior_content") or "")
@@ -3062,7 +3266,7 @@ class AgentManager:
 
         valid_history = [
             m for m in history_msgs
-            if m.get("id") != msg_id and str(m.get("content") or "").strip() and not m.get("is_error")
+            if m.get("id") != msg_id and (str(m.get("content") or "").strip() or (m.get("asset_ids") or []) or (m.get("jobs") or [])) and not m.get("is_error")
         ][-16:]
         if is_continue and cont_prior_body:
             valid_history.append({"role": "assistant", "content": cont_prior_body})
@@ -3088,9 +3292,7 @@ class AgentManager:
             anth_messages: list[dict[str, Any]] = []
             for idx, m in enumerate(valid_history):
                 role = "assistant" if m.get("role") == "assistant" else "user"
-                text = str(m.get("content") or "")
-                if idx == len(valid_history) - 1 and role == "user" and attachment_note:
-                    text += attachment_note
+                text = _annotate_msg_text(m, idx == len(valid_history) - 1 and role == "user" and not is_continue)
                 vis = _vision_blocks(m)
                 if vis and role == "user":
                     anth_messages.append({
@@ -3151,9 +3353,7 @@ class AgentManager:
             oai_messages: list[dict[str, Any]] = [{"role": "system", "content": STUDIO_AGENT_SYSTEM_PROMPT}]
             for idx, m in enumerate(valid_history):
                 role = "assistant" if m.get("role") == "assistant" else "user"
-                text = str(m.get("content") or "")
-                if idx == len(valid_history) - 1 and role == "user" and attachment_note:
-                    text += attachment_note
+                text = _annotate_msg_text(m, idx == len(valid_history) - 1 and role == "user" and not is_continue)
                 vis = _vision_blocks(m)
                 if vis and role == "user":
                     oai_messages.append({
@@ -3377,8 +3577,11 @@ class AgentManager:
             raise ValueError("消息内容为空")
 
         attached_paths: list[str] = []
+        effective_cli_ref_ids = list(attached_assets[:4])
+        if not effective_cli_ref_ids and _has_followup_image_edit_intent(user_prompt):
+            effective_cli_ref_ids = list((approval_state.get("fallback_session_image_ids") or [])[:4])
         if self.resolve_asset_path:
-            for aid in attached_assets[:4]:
+            for aid in effective_cli_ref_ids:
                 p = self.resolve_asset_path(_clean(aid))
                 if p and p.is_file():
                     attached_paths.append(str(p))
@@ -3396,11 +3599,12 @@ class AgentManager:
             studio_ctx = (
                 f"[小恐龙工作台联动上下文]\n"
                 f"- 共享作品目录 (KLONG_OUTPUT_DIR): {self.output_dir}\n"
-                f"- 如需生成图片可调用: python3 \"{GENERATE_IMAGE_SCRIPT}\" --model \"{approval_state.get('preferred_img') or self.default_image_model()}\" --prompt \"...\"\n"
+                f"- 如需文生图可调用: python3 \"{GENERATE_IMAGE_SCRIPT}\" --model \"{approval_state.get('preferred_img') or self.default_image_model()}\" --prompt \"...\"\n"
+                f"- 如需基于参考图改图/改字/保持原图一致，必须加传 --input-image \"<原图本地路径>\"（可重复传入多张），并在 --prompt 中明确仅修改目标局部、其余画面元素与原图 100% 保持一致！\n"
                 f"- 如需生成视频可调用: python3 \"{GENERATE_VIDEO_SCRIPT}\" --model \"{approval_state.get('preferred_vid') or self.default_video_model()}\" --prompt \"...\"\n"
             )
             if attached_paths:
-                studio_ctx += "- 用户附带的参考图片本地路径:\n" + "\n".join(f"  * {ap}" for ap in attached_paths) + "\n"
+                studio_ctx += "- 当前参考图片本地路径（改图/图生视频时请务必通过 --input-image / --reference-image 传入）:\n" + "\n".join(f"  * {ap}" for ap in attached_paths) + "\n"
             prior_pairs = [
                 m for m in history_msgs[:-2]
                 if m.get("id") != msg_id and str(m.get("content") or "").strip() and not m.get("is_error")
@@ -3414,7 +3618,7 @@ class AgentManager:
                 history_block = "\n近期对话上下文：\n" + "\n".join(lines) + "\n"
             full_prompt = f"{studio_ctx}{history_block}\n用户请求：\n{user_prompt}"
         elif attached_paths:
-            full_prompt = f"[附带参考图路径: {', '.join(attached_paths)}]\n\n{user_prompt}"
+            full_prompt = f"[附带参考图路径（改图时必须向 generate.py 传 --input-image）: {', '.join(attached_paths)}]\n\n{user_prompt}"
 
         # Isolate CLI working directory strictly to the dedicated output folder rather than the git repository root
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -3817,6 +4021,11 @@ class AgentManager:
                     return
                 history_copy = json.loads(json.dumps(session.get("messages") or []))
 
+            latest_user_msg = next((m for m in reversed(history_copy) if m.get("role") == "user"), {})
+            latest_user_text = str(latest_user_msg.get("content") or "")
+            prior_history_before_latest = history_copy[:-2] if len(history_copy) >= 2 else []
+            fallback_session_image_ids = self._most_recent_session_image_ids(prior_history_before_latest, msg_id)
+
             approval_state = {
                 "auto_approve": auto_approve,
                 "connection_id": connection_id,
@@ -3825,6 +4034,8 @@ class AgentManager:
                 "preferred_img_conn": preferred_img_conn,
                 "preferred_vid_conn": preferred_vid_conn,
                 "attached_assets": list(attached_assets),
+                "fallback_session_image_ids": fallback_session_image_ids,
+                "latest_user_text": latest_user_text,
                 "is_continue": is_continue,
                 "continue_prior_content": continue_prior_content,
                 "continue_prior_thinking": continue_prior_thinking,

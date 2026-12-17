@@ -228,6 +228,41 @@
                 </div>
               </template>
 
+              <!-- Bound Reference Images Preview (Image-to-Image / High Preservation) -->
+              <div v-if="approvalReferencePreviewItems.length" class="ka-field">
+                <div class="ka-label">
+                  <span>已绑定参考底图 ({{ approvalReferencePreviewItems.length }})</span>
+                  <small style="font-weight: 400; color: var(--st-ok, #16a34a)">原图直传生图引擎</small>
+                </div>
+                <div class="ka-inspector-ref-strip">
+                  <div
+                    v-for="refItem in approvalReferencePreviewItems"
+                    :key="refItem.key"
+                    class="ka-inspector-ref-chip"
+                  >
+                    <button
+                      type="button"
+                      class="ka-inspector-ref-thumb"
+                      :title="refItem.name || refItem.indexLabel"
+                      @click="refItem.url && $emit('preview-image', { id: refItem.value, url: refItem.url, name: refItem.name })"
+                    >
+                      <img v-if="refItem.url" :src="refItem.url" alt="" />
+                      <Icon v-else icon="lucide:image" width="14" height="14" />
+                      <span class="ka-inspector-ref-idx">{{ refItem.indexLabel }}</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="ka-inspector-ref-remove"
+                      title="移除此参考底图（改为纯文本生成）"
+                      aria-label="移除此参考底图"
+                      @click="removeApprovalRef(refItem)"
+                    >
+                      <Icon icon="lucide:x" width="10" height="10" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+
               <!-- Editable Refined Prompt -->
               <div class="ka-field">
                 <div class="ka-label">
@@ -274,6 +309,7 @@
                 <span class="ka-trace-step-title" style="white-space: nowrap">{{ toolFullLabel(current.toolName) }}</span>
                 <span v-if="current.toolStatus === 'rejected'" class="ka-pill">已取消</span>
                 <div v-else style="display: inline-flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden">
+                  <span v-if="dispatchedRefCount > 0" class="ka-pill ok">{{ dispatchedRefCount }}图参考</span>
                   <span v-if="executedGroupName" class="ka-pill">{{ executedGroupName }}</span>
                   <span v-else class="ka-trace-fn-badge">{{ current.toolName }}</span>
                 </div>
@@ -284,6 +320,33 @@
                 <div v-for="cell in specCells" :key="cell.label" class="ka-spec-cell">
                   <small>{{ cell.label }}</small>
                   <strong>{{ cell.value }}</strong>
+                </div>
+              </div>
+
+              <!-- Bound Reference Thumbnails (Dispatched Image-to-Image / Video Reference) -->
+              <div v-if="dispatchedReferences.length" class="ka-trace-prompt-wrap">
+                <div class="ka-trace-row" style="margin-bottom: 5px">
+                  <span style="font-size: 11px; color: var(--st-text-3); font-weight: 560">
+                    参考底图 ({{ dispatchedReferences.length }}) / 原图直传
+                  </span>
+                </div>
+                <div class="ka-inspector-ref-strip">
+                  <div
+                    v-for="(refItem, rIdx) in dispatchedReferences"
+                    :key="refItem.id || refItem.url || rIdx"
+                    class="ka-inspector-ref-chip"
+                  >
+                    <button
+                      type="button"
+                      class="ka-inspector-ref-thumb"
+                      :title="refItem.name || `@图${rIdx + 1}`"
+                      @click="refItem.url && $emit('preview-image', refItem)"
+                    >
+                      <img v-if="refItem.url" :src="refItem.url" alt="" />
+                      <Icon v-else icon="lucide:image" width="14" height="14" />
+                      <span class="ka-inspector-ref-idx">@图{{ rIdx + 1 }}</span>
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -604,6 +667,7 @@ const props = defineProps<{
   approving: boolean
   rerunning: boolean
   downloadUrlFn: (url: string) => string
+  resolveAssetFn?: (id: string) => Record<string, any> | undefined
 }>()
 
 const emit = defineEmits<{
@@ -641,6 +705,9 @@ const approvalDraft = reactive({
   count: 1,
   seconds: 5,
   prompt: '',
+  reference_asset_ids: [] as string[],
+  reference_images: [] as string[],
+  hadInitialRefs: false,
   switchToAuto: false,
 })
 
@@ -721,6 +788,15 @@ function syncDraftFromCurrent() {
     approvalDraft.count = [1, 2, 4, 8].includes(Number(args.count)) ? Number(args.count) : 1
     approvalDraft.prompt = String(args.prompt || '')
   }
+  const refIds = Array.isArray(args.reference_asset_ids)
+    ? args.reference_asset_ids.map((x: any) => String(x || '').trim()).filter(Boolean)
+    : []
+  const refUrls = Array.isArray(args.reference_images)
+    ? args.reference_images.map((x: any) => String(x || '').trim()).filter(Boolean)
+    : []
+  approvalDraft.reference_asset_ids = refIds
+  approvalDraft.reference_images = refUrls
+  approvalDraft.hadInitialRefs = (refIds.length + refUrls.length) > 0
   approvalDraft.switchToAuto = false
 }
 
@@ -748,9 +824,55 @@ function onPickApprovalVideoModel(rawVal: string | number) {
   approvalDraft.seconds = Math.max(spec.min_seconds, Math.min(spec.max_seconds, Number(approvalDraft.seconds) || spec.default_seconds))
 }
 
+interface ApprovalRefPreviewItem {
+  key: string
+  indexLabel: string
+  kind: 'asset' | 'url'
+  value: string
+  url: string
+  name: string
+}
+
+const approvalReferencePreviewItems = computed<ApprovalRefPreviewItem[]>(() => {
+  const items: ApprovalRefPreviewItem[] = []
+  approvalDraft.reference_asset_ids.forEach((aid) => {
+    const asset = props.resolveAssetFn?.(aid)
+    items.push({
+      key: `asset-${aid}`,
+      indexLabel: `@图${items.length + 1}`,
+      kind: 'asset',
+      value: aid,
+      url: String(asset?.url || asset?.remote_url || ''),
+      name: String(asset?.name || aid),
+    })
+  })
+  approvalDraft.reference_images.forEach((u) => {
+    items.push({
+      key: `url-${u}`,
+      indexLabel: `@图${items.length + 1}`,
+      kind: 'url',
+      value: u,
+      url: u,
+      name: '参考链接图片',
+    })
+  })
+  return items
+})
+
+function removeApprovalRef(item: ApprovalRefPreviewItem) {
+  if (item.kind === 'asset') {
+    approvalDraft.reference_asset_ids = approvalDraft.reference_asset_ids.filter((id) => id !== item.value)
+  } else {
+    approvalDraft.reference_images = approvalDraft.reference_images.filter((u) => u !== item.value)
+  }
+}
+
 function submitDecision(decision: 'approve' | 'reject') {
   const c = current.value
   if (!c) return
+  const keptAssetIds = [...approvalDraft.reference_asset_ids]
+  const keptRefUrls = [...approvalDraft.reference_images]
+  const explicitlyClearedRefs = approvalDraft.hadInitialRefs && !keptAssetIds.length && !keptRefUrls.length
   const argsPayload: Record<string, any> = c.toolName === 'generate_video'
     ? {
         model: approvalDraft.model,
@@ -759,6 +881,9 @@ function submitDecision(decision: 'approve' | 'reject') {
         aspect_ratio: approvalDraft.aspect_ratio,
         resolution: approvalDraft.resolution,
         seconds: approvalDraft.seconds,
+        reference_asset_ids: keptAssetIds,
+        reference_images: keptRefUrls,
+        ...(explicitlyClearedRefs ? { use_reference_images: false } : {}),
       }
     : {
         model: approvalDraft.model,
@@ -767,6 +892,9 @@ function submitDecision(decision: 'approve' | 'reject') {
         aspect_ratio: approvalDraft.aspect_ratio,
         resolution: approvalDraft.resolution,
         count: approvalDraft.count,
+        reference_asset_ids: keptAssetIds,
+        reference_images: keptRefUrls,
+        ...(explicitlyClearedRefs ? { use_reference_images: false } : {}),
         ...(c.toolArgs?.output_format ? { output_format: c.toolArgs.output_format } : {}),
         ...(c.toolArgs?.frame_count ? { frame_count: c.toolArgs.frame_count } : {}),
         ...(c.toolArgs?.frame_duration_ms ? { frame_duration_ms: c.toolArgs.frame_duration_ms } : {}),
@@ -859,6 +987,58 @@ const refinedPrompt = computed(() => (
     ? String(liveJob.value?.prompt || current.value?.jobRef?.prompt || current.value?.toolArgs?.prompt || '').trim()
     : ''
 ))
+
+const dispatchedReferences = computed<Array<{ id?: string; name?: string; url: string }>>(() => {
+  const c = current.value
+  if (!c || !isMediaTool.value) return []
+  const jobRefs = liveJob.value?.references
+  if (Array.isArray(jobRefs) && jobRefs.length) {
+    return jobRefs
+      .map((r: any, idx: number) => ({
+        id: String(r?.id || ''),
+        name: String(r?.name || `参考图 ${idx + 1}`),
+        url: String(r?.url || r?.remote_url || ''),
+      }))
+      .filter((r) => Boolean(r.url || r.id))
+  }
+  const out = c.toolOutput || {}
+  const args = c.toolArgs || {}
+  const rawAssetIds = (
+    (Array.isArray(out.reference_asset_ids) && out.reference_asset_ids.length ? out.reference_asset_ids : null)
+    || (Array.isArray(c.jobRef?.reference_asset_ids) && c.jobRef.reference_asset_ids.length ? c.jobRef.reference_asset_ids : null)
+    || (Array.isArray(args.reference_asset_ids) ? args.reference_asset_ids : [])
+  ) as any[]
+  const items: Array<{ id?: string; name?: string; url: string }> = []
+  for (const rawId of rawAssetIds) {
+    const aid = String(rawId || '').trim()
+    if (!aid) continue
+    const asset = props.resolveAssetFn?.(aid)
+    items.push({
+      id: aid,
+      name: String(asset?.name || aid),
+      url: String(asset?.url || asset?.remote_url || ''),
+    })
+  }
+  if (Array.isArray(args.reference_images)) {
+    for (const rawUrl of args.reference_images) {
+      const u = String(rawUrl || '').trim()
+      if (u) items.push({ name: '参考链接图片', url: u })
+    }
+  }
+  return items
+})
+
+const dispatchedRefCount = computed<number>(() => {
+  const c = current.value
+  if (!c || !isMediaTool.value) return 0
+  return Number(
+    liveJob.value?.reference_count
+    || dispatchedReferences.value.length
+    || c.toolOutput?.reference_count
+    || c.jobRef?.reference_count
+    || 0,
+  )
+})
 
 const specCells = computed(() => {
   const c = current.value
