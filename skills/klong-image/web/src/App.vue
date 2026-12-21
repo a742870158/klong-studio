@@ -1408,6 +1408,16 @@
               </div>
 
               <div style="display: flex; align-items: center; gap: 8px">
+                <button
+                  v-if="brokenBoardImageIds.length"
+                  type="button"
+                  class="ka-btn sm danger"
+                  title="一键清理外链已过期失效的历史占位记录"
+                  @click="cleanupBrokenBoardImages"
+                >
+                  <Icon icon="lucide:trash-2" width="12.5" height="12.5" />
+                  <span>清理失效项 ({{ brokenBoardImageIds.length }})</span>
+                </button>
                 <StageHistoryPopover
                   :items="imageHistoryItems"
                   :active-id="job?.id || ''"
@@ -1711,20 +1721,39 @@
                         >
                           <Icon :icon="img.starred ? 'lucide:star-filled' : 'lucide:star'" width="13" height="13" />
                         </button>
+                        <button
+                          type="button"
+                          class="ka-card-top-btn is-danger"
+                          title="删除此张作品"
+                          @click="deleteQuickReferenceAsset(img)"
+                        >
+                          <Icon icon="lucide:trash-2" width="12.5" height="12.5" />
+                        </button>
                       </div>
-                      <div v-if="!isImgLoaded(img.url)" class="ka-img-shimmer" aria-hidden="true"></div>
-                      <img
-                        :src="img.url"
-                        :alt="img.name"
-                        loading="lazy"
-                        class="ka-progressive-img"
-                        :class="{ 'is-loaded': isImgLoaded(img.url) }"
-                        style="cursor: zoom-in"
-                        @load="markImgLoaded(img.url)"
-                        @error="markImgLoaded(img.url)"
-                        @click="openGalleryImage(img)"
-                      />
-                      <div class="ka-card-scrim" aria-hidden="true"></div>
+                      <div v-if="isImgBroken(img)" class="ka-broken-art-card">
+                        <Icon icon="lucide:triangle-alert" width="18" height="18" />
+                        <strong>历史临时外链已过期</strong>
+                        <small>{{ img.name }}</small>
+                        <button type="button" class="ka-btn sm danger" @click.stop="deleteQuickReferenceAsset(img)">
+                          <Icon icon="lucide:trash-2" width="12" height="12" />
+                          <span>移除记录</span>
+                        </button>
+                      </div>
+                      <template v-else>
+                        <div v-if="!isImgLoaded(img.url)" class="ka-img-shimmer" aria-hidden="true"></div>
+                        <img
+                          :src="img.url"
+                          :alt="img.name"
+                          loading="lazy"
+                          class="ka-progressive-img"
+                          :class="{ 'is-loaded': isImgLoaded(img.url) }"
+                          style="cursor: zoom-in"
+                          @load="onBoardImgLoad(img)"
+                          @error="onBoardImgError(img)"
+                          @click="openGalleryImage(img)"
+                        />
+                        <div class="ka-card-scrim" aria-hidden="true"></div>
+                      </template>
                       <div class="ka-hover-dock" @click.stop>
                         <button
                           v-if="img.prompt || img.references?.length"
@@ -2461,6 +2490,16 @@
               </div>
 
               <div style="display: flex; align-items: center; gap: 8px">
+                <button
+                  v-if="brokenBoardImageIds.length"
+                  type="button"
+                  class="ka-btn sm danger"
+                  title="一键清理外链已过期失效的历史占位记录"
+                  @click="cleanupBrokenBoardImages"
+                >
+                  <Icon icon="lucide:trash-2" width="12.5" height="12.5" />
+                  <span>清理失效项 ({{ brokenBoardImageIds.length }})</span>
+                </button>
                 <StageHistoryPopover
                   :items="videoHistoryItems"
                   :active-id="videoJob?.id || ''"
@@ -4404,11 +4443,47 @@ function onWindowResize() {
   windowWidth.value = window.innerWidth
 }
 const loadedImgUrls = reactive(new Set<string>())
+const brokenAssetIds = reactive(new Set<string>())
 function isImgLoaded(url?: string): boolean {
   return !url || loadedImgUrls.has(url)
 }
 function markImgLoaded(url?: string) {
   if (url) loadedImgUrls.add(url)
+}
+function isImgBroken(img?: Record<string, any> | null): boolean {
+  if (!img) return false
+  if (!String(img.url || '').trim()) return true
+  return brokenAssetIds.has(String(img.id || img.url))
+}
+function onBoardImgLoad(img: Record<string, any>) {
+  markImgLoaded(img.url)
+  brokenAssetIds.delete(String(img.id || img.url))
+}
+function onBoardImgError(img: Record<string, any>) {
+  markImgLoaded(img.url)
+  if (img?.id || img?.url) brokenAssetIds.add(String(img.id || img.url))
+}
+const brokenBoardImageIds = computed(() => (
+  folderFeedImageAssets.value
+    .filter((item) => isImgBroken(item) && item.id)
+    .map((item) => String(item.id))
+))
+async function cleanupBrokenBoardImages() {
+  const ids = [...brokenBoardImageIds.value]
+  if (!ids.length) return
+  try {
+    await api('/api/gallery/action', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'delete', scope: 'ids', ids, exclude_ids: [] }),
+    })
+    ids.forEach((id) => brokenAssetIds.delete(id))
+    await Promise.all([loadBoardAssets(), loadStorage(), loadJobHistory(true)])
+    if (activeView.value === 'gallery') void resetGallery(galleryPage.value)
+    showToast('success', `已清理 ${ids.length} 条过期失效记录`)
+  } catch (error: any) {
+    showToast('error', error?.message || '清理失败')
+  }
 }
 
 const dismissedFailureStorageKey = 'klong-studio-dismissed-failures-v1'
@@ -6739,11 +6814,20 @@ async function persistBrowserStorage() {
   }
 }
 async function clearBrowserWorkspace() {
-  if (!await requestConfirmation({ title: '清空浏览器作品？', message: '已保存的密钥不受影响。', confirmLabel: '清空', tone: 'danger' })) return
+  if (!await requestConfirmation({ title: '清空浏览器作品？', message: '将清空当前浏览器的全部作品与创作记录，已保存的密钥与对话不受影响。', confirmLabel: '确认清空', tone: 'danger' })) return
   try {
     storageBusy.value = true
     Object.assign(storageStatus, await storageAction({ action: 'clear' }))
-    await Promise.all([resetGallery(), loadBoardAssets()])
+    job.value = null
+    videoJob.value = null
+    jobHistory.value = []
+    boardAssets.value = []
+    allMediaAssets.value = []
+    galleryItems.value = []
+    gallerySelectedIds.clear()
+    brokenAssetIds.clear()
+    await Promise.all([resetGallery(1), loadBoardAssets(), loadJobHistory(true)])
+    showToast('success', '已清空浏览器作品与创作记录')
   } finally {
     storageBusy.value = false
   }
@@ -8146,8 +8230,9 @@ async function deleteQuickReferenceAsset(asset: Record<string, any>) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action: 'delete', scope: 'ids', ids: [id], exclude_ids: [] }),
     })
-    await Promise.all([loadBoardAssets(), loadStorage()])
-    showToast('success', isVid ? '已删除该引用视频' : '已删除该引用图片')
+    brokenAssetIds.delete(id)
+    await Promise.all([loadBoardAssets(), loadStorage(), loadJobHistory(true)])
+    showToast('success', isVid ? '已删除该视频' : '已删除该作品')
   } catch (error: any) {
     await loadBoardAssets()
     showToast('error', error?.message || '删除引用失败')

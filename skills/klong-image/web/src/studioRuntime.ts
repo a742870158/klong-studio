@@ -2000,8 +2000,32 @@ class BrowserRuntime implements StudioRuntime {
     }
     if (action !== 'delete') throw new Error('不支持的作品库操作')
     const images = await this.selectedImages(payload)
-    const transaction = this.db.transaction('images', 'readwrite')
-    for (const image of images) transaction.store.delete(image.id)
+    const deletedIds = new Set(images.map((img) => String(img.id)))
+    const transaction = this.db.transaction(['images', 'jobs'], 'readwrite')
+    const imgStore = transaction.objectStore('images')
+    const jobStore = transaction.objectStore('jobs')
+    for (const image of images) imgStore.delete(image.id)
+    const allJobs = await jobStore.getAll() as Array<Record<string, any>>
+    for (const jb of allJobs) {
+      let changed = false
+      if (Array.isArray(jb?.result?.images)) {
+        const nextImgs = jb.result.images.filter((it: any) => !deletedIds.has(String(it?.id || '')))
+        if (nextImgs.length !== jb.result.images.length) {
+          jb.result.images = nextImgs
+          changed = true
+        }
+      }
+      if (Array.isArray(jb?.result?.videos)) {
+        const nextVids = jb.result.videos.filter((it: any) => !deletedIds.has(String(it?.id || '')))
+        if (nextVids.length !== jb.result.videos.length) {
+          jb.result.videos = nextVids
+          changed = true
+        }
+      }
+      if (changed) {
+        jobStore.put(jb)
+      }
+    }
     await transaction.done
     for (const image of images) {
       const url = this.objectUrls.get(image.id)

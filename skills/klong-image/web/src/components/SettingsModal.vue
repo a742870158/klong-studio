@@ -161,102 +161,180 @@
             </div>
           </form>
 
-          <!-- TAB 2: STORAGE -->
+          <!-- TAB 2: STORAGE & NETWORK -->
           <div v-else-if="section === 'storage'" key="storage" class="ka-modal-main">
-            <div class="ka-field">
-              <div class="ka-label">
-                <span>{{ runtimeMode === 'browser' ? '浏览器本地存储' : '作品保存目录' }}</span>
-                <small style="font-weight: 400; color: var(--st-text-3)">{{ storageStatus.image_count }} 件 / {{ formatBytesFn(storageStatus.total_bytes) }}</small>
+            <div class="ka-storage-card">
+              <div class="ka-storage-head">
+                <div class="ka-storage-title-group">
+                  <span class="ka-storage-icon-badge">
+                    <Icon icon="lucide:hard-drive" width="16" height="16" />
+                  </span>
+                  <div class="ka-storage-title-text">
+                    <div class="ka-storage-title-row">
+                      <strong>{{ runtimeMode === 'browser' ? '浏览器本地存储' : '作品保存目录' }}</strong>
+                      <span v-if="runtimeMode === 'browser'" class="ka-pill" :class="{ ok: Boolean(storageStatus.browser_persisted) }">
+                        {{ storageStatus.browser_persisted ? '持久化保护中' : '本机隔离存储' }}
+                      </span>
+                    </div>
+                    <span class="ka-storage-sub">
+                      {{
+                        runtimeMode === 'browser'
+                          ? (storageStatus.quota_bytes > 0
+                              ? `浏览器可用配额约 ${formatBytesFn(storageStatus.quota_bytes)}`
+                              : 'IndexedDB 本地数据库，零服务端落盘')
+                          : (storageStatus.output_dir || '本地磁盘作品文件夹')
+                      }}
+                    </span>
+                  </div>
+                </div>
+
+                <div v-if="runtimeMode === 'browser'" class="ka-storage-actions">
+                  <button
+                    v-if="!storageStatus.browser_persisted"
+                    type="button"
+                    class="ka-btn sm"
+                    :disabled="storageBusy"
+                    @click="$emit('persist-browser')"
+                  >
+                    申请持久化
+                  </button>
+                  <button
+                    type="button"
+                    class="ka-btn sm danger"
+                    :disabled="storageBusy"
+                    @click="$emit('clear-browser')"
+                  >
+                    <Icon icon="lucide:trash-2" width="12.5" height="12.5" />
+                    <span>清空作品</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="ka-storage-stats">
+                <div class="ka-storage-stat-cell">
+                  <small>已用空间</small>
+                  <strong>{{ formatBytesFn(storageStatus.total_bytes || 0) }}</strong>
+                </div>
+                <div class="ka-storage-stat-cell">
+                  <small>图片作品</small>
+                  <strong>{{ storageStatus.photo_count ?? storageStatus.image_count ?? 0 }} 张</strong>
+                </div>
+                <div class="ka-storage-stat-cell">
+                  <small>视频作品</small>
+                  <strong>{{ storageStatus.video_count ?? 0 }} 段</strong>
+                </div>
               </div>
 
               <template v-if="runtimeMode === 'local'">
-                <div style="display: flex; gap: 8px">
+                <div class="ka-storage-path-row">
                   <input
                     :value="storageDraftPath"
-                    class="ka-input"
+                    class="ka-input ka-storage-path-input"
                     :disabled="storageStatus.locked || storageBusy"
                     @input="$emit('update:storageDraftPath', ($event.target as HTMLInputElement).value)"
                   />
-                  <button v-if="!storageStatus.locked" type="button" class="ka-btn" :disabled="storageBusy" @click="$emit('pick-folder')">浏览</button>
-                  <button type="button" class="ka-btn" :disabled="storageBusy" @click="$emit('open-folder')">打开</button>
+                  <button v-if="!storageStatus.locked" type="button" class="ka-btn sm" :disabled="storageBusy" @click="$emit('pick-folder')">浏览</button>
+                  <button type="button" class="ka-btn sm" :disabled="storageBusy" @click="$emit('open-folder')">打开</button>
                 </div>
-                <div v-if="!storageStatus.locked" class="ka-modal-foot" style="justify-content: flex-end">
-                  <button type="button" class="ka-btn" :disabled="storageBusy" @click="$emit('reset-folder')">恢复默认</button>
-                  <button type="button" class="ka-btn primary" :disabled="storageBusy || storageDraftPath.trim() === storageStatus.output_dir.trim()" @click="$emit('save-folder')">保存</button>
-                </div>
-              </template>
-              <template v-else>
-                <p style="margin: 2px 0 8px; font-size: 12px; line-height: 1.55; color: var(--st-text-3)">
-                  零服务端落盘：API 密钥（浏览器不可导出 AES-GCM 256 位加密）、生成图片/视频与对话记录均保存在当前浏览器的本地 IndexedDB 中，多用户完全物理隔离、不占服务器磁盘。更换设备或清理浏览器数据前请先在「作品归档」打包下载重要作品。
-                </p>
-                <div style="display: flex; gap: 8px; margin-top: 4px">
-                  <button v-if="!storageStatus.browser_persisted" type="button" class="ka-btn" :disabled="storageBusy" @click="$emit('persist-browser')">申请持久化</button>
-                  <button type="button" class="ka-btn danger" :disabled="storageBusy" @click="$emit('clear-browser')">清空作品</button>
+                <div v-if="!storageStatus.locked" style="display: flex; justify-content: flex-end; gap: 8px">
+                  <button type="button" class="ka-btn sm" :disabled="storageBusy" @click="$emit('reset-folder')">恢复默认</button>
+                  <button
+                    type="button"
+                    class="ka-btn sm primary"
+                    :disabled="storageBusy || storageDraftPath.trim() === String(storageStatus.output_dir || '').trim()"
+                    @click="$emit('save-folder')"
+                  >
+                    保存目录
+                  </button>
                 </div>
               </template>
+              <p v-else class="ka-storage-note">
+                <Icon icon="lucide:shield-check" width="14.5" height="14.5" class="ka-storage-note-icon" />
+                <span>API 密钥（AES-GCM 256 位不可导出加密）、生成作品与对话均仅保存在当前浏览器，多用户物理隔离；换设备或清理浏览器缓存前请先在「作品归档」打包备份。</span>
+              </p>
             </div>
 
-            <div class="ka-field" style="margin-top: 4px">
-              <div class="ka-label">
-                <span>请求超时上限（默认 10 分钟）</span>
-                <div style="display: inline-flex; align-items: center; gap: 5px; font-weight: 400; color: var(--st-text-3)">
-                  <input
-                    type="number"
-                    min="1"
-                    max="30"
-                    :value="Math.round(requestTimeout / 60)"
-                    class="ka-input"
-                    style="width: 58px; height: 26px; padding: 0 7px; font-size: 12px; text-align: center"
-                    @change="$emit('update:requestTimeout', Math.max(60, Math.min(1800, (Number(($event.target as HTMLInputElement).value) || 10) * 60)))"
-                  />
-                  <small>分钟</small>
+            <div class="ka-net-card">
+              <div class="ka-net-block">
+                <div class="ka-net-head">
+                  <div class="ka-net-title">
+                    <strong>请求超时上限</strong>
+                    <small>单次生图、视频或长思考的最大等待时长</small>
+                  </div>
+                  <label class="ka-unit-capsule" title="自定义分钟数 (1-30)">
+                    <input
+                      type="number"
+                      min="1"
+                      max="30"
+                      :value="Math.round(requestTimeout / 60)"
+                      @change="$emit('update:requestTimeout', Math.max(60, Math.min(1800, (Number(($event.target as HTMLInputElement).value) || 10) * 60)))"
+                    />
+                    <span>分钟</span>
+                  </label>
                 </div>
+                <SegmentedTabs
+                  :model-value="[300, 600, 900, 1200].includes(requestTimeout) ? requestTimeout : 0"
+                  :options="timeoutOptions"
+                  variant="capsule"
+                  size="sm"
+                  block
+                  aria-label="请求超时上限"
+                  @update:model-value="Number($event) > 0 && $emit('update:requestTimeout', Number($event))"
+                />
               </div>
-              <SegmentedTabs
-                :model-value="[300, 600, 900, 1200].includes(requestTimeout) ? requestTimeout : 0"
-                :options="timeoutOptions"
-                variant="capsule"
-                size="sm"
-                block
-                aria-label="请求超时上限"
-                @update:model-value="Number($event) > 0 && $emit('update:requestTimeout', Number($event))"
-              />
-            </div>
 
-            <div class="ka-field">
-              <div class="ka-label">
-                <span>网络断连自动重试</span>
-                <small style="font-weight: 400; color: var(--st-text-3)">仅针对连接中断与网关 5xx</small>
+              <div class="ka-net-divider"></div>
+
+              <div class="ka-net-block">
+                <div class="ka-net-head">
+                  <div class="ka-net-title">
+                    <strong>网络断连自动重试</strong>
+                  </div>
+                  <span class="ka-net-hint">仅针对连接中断与网关 5xx</span>
+                </div>
+                <SegmentedTabs
+                  :model-value="networkRetries"
+                  :options="retryOptions"
+                  variant="capsule"
+                  size="sm"
+                  block
+                  aria-label="网络断连自动重试"
+                  @update:model-value="$emit('update:networkRetries', Number($event))"
+                />
               </div>
-              <SegmentedTabs
-                :model-value="networkRetries"
-                :options="retryOptions"
-                variant="capsule"
-                size="sm"
-                block
-                aria-label="网络断连自动重试"
-                @update:model-value="$emit('update:networkRetries', Number($event))"
-              />
             </div>
           </div>
 
           <!-- TAB 3: UPDATES -->
           <div v-else key="updates" class="ka-modal-main">
-            <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap">
-              <div>
-                <strong style="font-size: 14px">当前版本 v{{ appVersion }}</strong>
-                <p style="margin: 4px 0 0; font-size: 12.5px; color: var(--st-text-3)">
-                  {{ updateStatus.checking ? '正在检查版本…' : updateAvailable ? `可更新至 ${updateStatus.latestVersion}` : '当前已是最新版本' }}
-                </p>
-              </div>
-              <div style="display: flex; gap: 8px">
-                <button type="button" class="ka-btn" :disabled="updateStatus.checking || updatingSystem" @click="$emit('check-updates')">
-                  <Icon icon="lucide:refresh-cw" :class="{ spin: updateStatus.checking }" width="13" height="13" />检查更新
-                </button>
-                <button v-if="runtimeMode === 'local'" type="button" class="ka-btn primary" :disabled="updatingSystem" @click="$emit('run-update')">
-                  <Icon :icon="updatingSystem ? 'lucide:loader-circle' : 'lucide:arrow-up-circle'" :class="{ spin: updatingSystem }" width="14" height="14" />
-                  {{ updatingSystem ? '更新中…' : '一键更新' }}
-                </button>
+            <div class="ka-storage-card">
+              <div class="ka-storage-head">
+                <div class="ka-storage-title-group">
+                  <span class="ka-storage-icon-badge">
+                    <Icon icon="lucide:refresh-cw" :class="{ spin: updateStatus.checking }" width="15" height="15" />
+                  </span>
+                  <div class="ka-storage-title-text">
+                    <div class="ka-storage-title-row">
+                      <strong>小恐龙工作台 v{{ appVersion }}</strong>
+                      <span class="ka-pill" :class="{ ok: !updateAvailable && !updateStatus.checking, 'warn-pill': updateAvailable }">
+                        {{ updateStatus.checking ? '检查中' : updateAvailable ? `发现新版 ${updateStatus.latestVersion}` : '已是最新' }}
+                      </span>
+                    </div>
+                    <span class="ka-storage-sub">
+                      {{ runtimeMode === 'browser' ? '云端容器版随官方镜像热更新' : '支持一键拉取最新发行版并平滑热重启' }}
+                    </span>
+                  </div>
+                </div>
+                <div class="ka-storage-actions">
+                  <button type="button" class="ka-btn sm" :disabled="updateStatus.checking || updatingSystem" @click="$emit('check-updates')">
+                    <Icon icon="lucide:refresh-cw" :class="{ spin: updateStatus.checking }" width="12.5" height="12.5" />
+                    <span>检查更新</span>
+                  </button>
+                  <button v-if="runtimeMode === 'local'" type="button" class="ka-btn sm primary" :disabled="updatingSystem" @click="$emit('run-update')">
+                    <Icon :icon="updatingSystem ? 'lucide:loader-circle' : 'lucide:arrow-up-circle'" :class="{ spin: updatingSystem }" width="13.5" height="13.5" />
+                    <span>{{ updatingSystem ? '更新中…' : '一键更新' }}</span>
+                  </button>
+                </div>
               </div>
             </div>
           </div>
